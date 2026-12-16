@@ -2100,7 +2100,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
       }
       if (mode === 'working') {
         const phi0 = Math.acos(Math.max(-1, Math.min(1, s.fy)))
-        const flow = t * (0.9 + 0.55 * Math.sin(phi0 * 2 - t * 1.2))
+        const flow = t * 0.9 + 0.55 * Math.sin(phi0 * 2 - t * 1.2)
         const th = s.fth + flow
         const phi = Math.max(0.14, Math.min(Math.PI - 0.14, phi0 + Math.sin(t * 1.7 + s.h1 * 6.283) * 0.16))
         const sp = Math.sin(phi)
@@ -2315,7 +2315,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         }
 
         if (isAnimated) st.t += dt
-        const k = 1 - Math.exp(-dt * 5.2)
+        const k = 1 - Math.exp(-dt * 6.2)
         let maxDelta = Math.abs(fadeTarget - st.fade)
         for (let i = 0; i < ORB_N; i++) {
           const p = st.particles[i]
@@ -3672,7 +3672,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
 
     return {
       inject: ['slots'],
-      _internals: { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother },
+      _internals: { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget },
       apply(ctx) {
         const store = createStore(ctx)
         const disposeStyle = mountStyle(STYLE_ID, buildStylesheet())

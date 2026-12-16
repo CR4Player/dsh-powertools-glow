@@ -520,7 +520,7 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
     assert.equal(docAttrs.size, 0)
 
     // Unit-test resolveDshOrbMode & extractEventSignals across real DSH events
-    const { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother } = plugin._internals
+    const { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget } = plugin._internals
     assert.equal(resolveDshOrbMode({ running: false }), null)
     assert.equal(resolveDshOrbMode({ running: false, completed: true }), 'complete')
     assert.equal(resolveDshOrbMode({ running: false, failed: true }), 'error')
@@ -622,6 +622,25 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
     assert.deepEqual(smoother.evaluate('breathing'), { mode: 'breathing', nextCheckMs: 0 })
     assert.deepEqual(smoother.evaluate('searching'), { mode: 'searching', nextCheckMs: 0 })
     assert.deepEqual(smoother.evaluate('complete'), { mode: 'complete', nextCheckMs: 0 })
+
+    // Regression: working mode stays spherical (no horizontal collapse) even after t = 120s
+    let simT = 120
+    const dt = 0.016
+    const k = 1 - Math.exp(-dt * 6.2)
+    const simParticles = Array.from({ length: 128 }, (_, i) => orbParticleTarget('working', i, simT))
+    for (let frame = 0; frame < 60; frame++) {
+      simT += dt
+      for (let i = 0; i < 128; i++) {
+        const p = simParticles[i]
+        const tg = orbParticleTarget('working', i, simT)
+        p.x += (tg.x - p.x) * k
+        p.y += (tg.y - p.y) * k
+        p.z += (tg.z - p.z) * k
+      }
+    }
+    const equatorial = simParticles.filter((p) => Math.abs(p.y) < 0.35)
+    const avgHorizRadius = equatorial.reduce((sum, p) => sum + Math.hypot(p.x, p.z), 0) / equatorial.length
+    assert.ok(avgHorizRadius > 0.65, `expected spherical working radius > 0.65, got ${avgHorizRadius}`)
   } finally {
     globalThis.window = savedGlobals.window
     globalThis.document = savedGlobals.document
