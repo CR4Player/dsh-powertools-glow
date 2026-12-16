@@ -1,0 +1,832 @@
+<!doctype html>
+<html lang="zh">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DSH Powertools Glow — 离线预览</title>
+  <style>
+    :root {
+      --dsw-alias-bg-base: #f5f7fb;
+      --dsw-alias-bg-layer-1: #ffffff;
+      --dsw-alias-bg-secondary: rgba(15, 23, 42, 0.04);
+      --dsw-alias-border-primary: rgba(15, 23, 42, 0.12);
+      --dsw-alias-label-primary: #0f172a;
+      --dsw-alias-label-secondary: #475569;
+      --dsw-alias-label-tertiary: #64748b;
+      --dsw-alias-interactive-bg-hover: rgba(15, 23, 42, 0.07);
+      --dsw-alias-state-business-primary: #4176e6;
+      --dsw-alias-brand-primary-new-colorprimary-new-color: #4176e6;
+      --dsw-alias-state-error-primary: #e5484d;
+      --dsw-radius-sm: 8px;
+      --dsw-radius-md: 12px;
+    }
+    body[data-ds-dark-theme] {
+      --dsw-alias-bg-base: #0b0c10;
+      --dsw-alias-bg-layer-1: #14161c;
+      --dsw-alias-bg-secondary: rgba(255, 255, 255, 0.035);
+      --dsw-alias-border-primary: rgba(255, 255, 255, 0.11);
+      --dsw-alias-label-primary: #f1f5f9;
+      --dsw-alias-label-secondary: #a1a1aa;
+      --dsw-alias-label-tertiary: #71717a;
+      --dsw-alias-interactive-bg-hover: rgba(255, 255, 255, 0.07);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--dsw-alias-bg-base);
+      color: var(--dsw-alias-label-primary);
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 268px 1fr 430px;
+      grid-template-rows: 48px 1fr;
+      height: 100vh;
+    }
+    @media (max-width: 1120px) {
+      .app { grid-template-columns: 230px 1fr; grid-template-rows: auto 1fr auto; height: auto; min-height: 100vh; }
+      .settings-pane { grid-column: 1 / -1; }
+    }
+    .topbar {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 16px;
+      border-bottom: 1px solid var(--dsw-alias-border-primary);
+      background: var(--dsw-alias-bg-layer-1);
+      font-size: 12.5px;
+      flex-wrap: wrap;
+    }
+    .topbar-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      padding: 4px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--dsw-alias-border-primary);
+      background: transparent;
+      color: var(--dsw-alias-label-secondary);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+    .btn[data-active="true"] {
+      border-color: var(--dsw-alias-state-business-primary);
+      background: color-mix(in oklab, var(--dsw-alias-state-business-primary) 16%, transparent);
+      color: var(--dsw-alias-label-primary);
+      font-weight: 500;
+    }
+    .sidebar {
+      border-right: 1px solid var(--dsw-alias-border-primary);
+      padding: 14px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      background: color-mix(in oklab, var(--dsw-alias-bg-layer-1) 60%, var(--dsw-alias-bg-base));
+    }
+    .sb-head {
+      display: flex;
+      justify-content: space-between;
+      padding: 2px 8px 4px;
+      font-size: 12px;
+      color: var(--dsw-alias-label-tertiary);
+    }
+    .sb-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+      background: color-mix(in oklab, var(--dsw-alias-bg-layer-1) 70%, transparent);
+      border: 1px solid rgba(127, 127, 127, 0.08);
+    }
+    .sb-row[aria-selected="true"] {
+      background: var(--dsw-alias-bg-layer-1);
+    }
+    .sb-row-title {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--dsw-alias-label-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sb-row-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--dsw-alias-label-tertiary);
+    }
+    .main {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-width: 0;
+    }
+    .dsh-session-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 46px;
+      padding: 0 20px;
+      border-bottom: 1px solid var(--dsw-alias-border-primary);
+    }
+    .dsh-header-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--dsw-alias-label-primary);
+      margin-right: auto;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .dsh-header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--dsw-alias-label-tertiary);
+      font-size: 12px;
+    }
+    .chat-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      padding: 20px 28px 24px;
+      gap: 14px;
+    }
+    .chat-hint {
+      margin: auto 0;
+      text-align: center;
+      color: var(--dsw-alias-label-tertiary);
+      font-size: 13px;
+      line-height: 1.7;
+    }
+    .composer-wrap {
+      width: 100%;
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .dsh-running-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 6px;
+      font-size: 13px;
+      color: var(--dsw-alias-label-secondary);
+    }
+    .dsh-running-row[hidden] { display: none; }
+    .dsh-running-content {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dsh-running-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 16px;
+      height: 16px;
+      color: #a855f7;
+    }
+    .dsh-running-text {
+      background: linear-gradient(90deg, #c084fc, #f472b6, #facc15);
+      -webkit-background-clip: text;
+      color: transparent;
+      font-weight: 500;
+    }
+    .composer-card {
+      border-radius: 20px;
+      background: var(--dsw-alias-bg-layer-1);
+      border: 1px solid var(--dsw-alias-border-primary);
+      padding: 16px 18px 13px;
+      min-height: 92px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+    }
+    .composer-input {
+      background: transparent;
+      border: none;
+      outline: none;
+      color: var(--dsw-alias-label-primary);
+      font-size: 14.5px;
+      width: 100%;
+    }
+    .composer-input::placeholder { color: var(--dsw-alias-label-tertiary); }
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+      color: var(--dsw-alias-label-secondary);
+    }
+    .composer-footer-left, .composer-footer-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--dsw-alias-border-primary);
+      background: color-mix(in oklab, var(--dsw-alias-bg-base) 55%, transparent);
+      font-size: 12px;
+    }
+    .model-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(139, 92, 246, 0.55);
+      font-size: 12px;
+    }
+    .send-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(99, 132, 255, 0.28);
+      color: #c7d2fe;
+      font-size: 13px;
+    }
+    .approval-takeover-card {
+      overflow: hidden;
+      border-radius: 18px;
+      border: 1px solid color-mix(in oklab, #f59e0b 52%, transparent);
+      background: var(--dsw-alias-bg-layer-1);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16);
+      display: flex;
+      flex-direction: column;
+    }
+    .approval-takeover-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 16px;
+      background: color-mix(in oklab, #f59e0b 14%, transparent);
+      color: #f59e0b;
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+    .approval-takeover-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #f59e0b;
+      flex: none;
+    }
+    .approval-takeover-body {
+      padding: 12px 16px 4px;
+      font-size: 14px;
+      color: var(--dsw-alias-label-primary);
+    }
+    .approval-takeover-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 10px 16px 12px;
+    }
+    .settings-pane {
+      border-left: 1px solid var(--dsw-alias-border-primary);
+      padding: 18px 20px;
+      overflow-y: auto;
+      background: var(--dsw-alias-bg-base);
+    }
+  </style>
+</head>
+<body data-ds-dark-theme>
+  <div class="app">
+    <header class="topbar">
+      <strong>DSH Powertools Glow 离线预览</strong>
+      <div class="topbar-group">
+        <span>主会话阶段:</span>
+        <button class="btn" id="st-solving" data-active="true">思考推演</button>
+        <button class="btn" id="st-searching" data-active="false">检索查阅</button>
+        <button class="btn" id="st-working" data-active="false">工具执行</button>
+        <button class="btn" id="st-composing" data-active="false">生成回复</button>
+        <button class="btn" id="st-connecting" data-active="false">协作连接</button>
+        <button class="btn" id="st-waiting" data-active="false">待确认</button>
+        <button class="btn" id="st-complete" data-active="false">已完成</button>
+        <button class="btn" id="st-idle" data-active="false">空闲</button>
+        <button class="btn" id="toggle-theme">切换明暗</button>
+      </div>
+    </header>
+
+    <aside class="sidebar">
+      <div class="sb-head"><span>进行中</span><span>2</span></div>
+      <div class="sb-row" data-row-key="session:run-1" aria-selected="true">
+        <div class="sb-row-title">DSH Powertools 动效工具咨询</div>
+        <div class="sb-row-meta"><span>测试</span><span id="meta-run-1">思考推演</span></div>
+      </div>
+      <div class="sb-row" data-row-key="session:wait-1" aria-selected="false">
+        <div class="sb-row-title">等待工具执行审批</div>
+        <div class="sb-row-meta"><span>测试</span><span>待审批</span></div>
+      </div>
+      <div class="sb-row" data-row-key="session:idle-1" aria-selected="false">
+        <div class="sb-row-title">历史已完成会话</div>
+        <div class="sb-row-meta"><span>测试</span><span>13 步</span></div>
+      </div>
+    </aside>
+
+    <main class="main" data-conversation-session="run-1">
+      <header class="dsh-session-header" data-window-drag>
+        <span class="dsh-header-title">测试 / DSH Powertools 动效工具咨询</span>
+        <div class="dsh-header-actions" data-slot="conversation.session.header.actions">
+          <span>⋯</span>
+        </div>
+      </header>
+
+      <div class="chat-body">
+        <div class="chat-hint">
+          <p>顶部按钮可切换主会话的 5 种运行态 + 待确认 + 空闲。</p>
+          <p>右侧设置页可把 3D 粒子球在「输入框居中背景」「输入框左侧背景」「会话标题栏」「状态行 (替换鲸鱼尾)」之间实时切换。</p>
+        </div>
+
+        <div class="composer-wrap" data-composer-seat="">
+          <div class="dsh-running-row" id="mock-running-row" data-chat-running="true">
+            <span class="dsh-running-content runningContent">
+              <span class="dsh-running-icon runningIcon" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                  <path d="M5 13C5.3 9.7 7.1 7.6 10.6 5.2C11.2 4.8 11.7 3.7 11.5 2.9C10.1 3.7 8.4 4.1 6.7 3.9C6.8 5.2 6.2 6.6 5.2 7.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                </svg>
+              </span>
+              <span class="dsh-running-text" id="running-text">正在思考推演…</span>
+            </span>
+          </div>
+
+          <div class="composer-card" id="mock-composer-card" data-composer-card="true">
+            <input class="composer-input" placeholder="输入消息，@ 引用，/ 选择操作" />
+            <div class="composer-footer">
+              <div class="composer-footer-left">
+                <span class="pill-btn">＋</span>
+                <span class="pill-btn">完全权限 ▾</span>
+                <span class="pill-btn">Prompt</span>
+                <span class="pill-btn">A2UI</span>
+              </div>
+              <div class="composer-footer-right">
+                <span class="model-pill">DeepSeek V4.1 Flash max ▾</span>
+                <span class="send-btn">↑</span>
+              </div>
+            </div>
+          </div>
+
+          <div id="mock-takeover" data-approval-key="preview-approval" style="display: none">
+            <div class="approval-takeover-card">
+              <div class="approval-takeover-strip strip">
+                <span class="approval-takeover-dot"></span>
+                <span>等待确认</span>
+              </div>
+              <div class="approval-takeover-body">允许执行命令或外部 MCP 工具调用？</div>
+              <div class="approval-takeover-actions">
+                <span class="pill-btn">拒绝</span>
+                <span class="model-pill">允许一次</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <section class="settings-pane" id="settings-mount"></section>
+  </div>
+
+  <script>
+    const MiniReact = (() => {
+      let currentComp = null
+      let hookIndex = 0
+
+      function disposeInstance(instance) {
+        for (const child of instance.children) disposeInstance(child)
+        instance.children = []
+        for (const unsub of instance.subs) { try { unsub() } catch {} }
+        instance.subs = []
+        for (const hook of instance.hooks) {
+          if (hook && typeof hook.cleanup === 'function') {
+            try { hook.cleanup() } catch {}
+            hook.cleanup = null
+          }
+        }
+      }
+
+      function renderTree(vnode, ownerInstance) {
+        if (vnode === null || vnode === undefined || typeof vnode === 'boolean') {
+          return document.createTextNode('')
+        }
+        if (typeof vnode === 'string' || typeof vnode === 'number') {
+          return document.createTextNode(String(vnode))
+        }
+        if (Array.isArray(vnode)) {
+          const frag = document.createDocumentFragment()
+          for (const child of vnode) frag.appendChild(renderTree(child, ownerInstance))
+          return frag
+        }
+        if (typeof vnode.type === 'function') {
+          return mountComponent(vnode.type, vnode.props || {}, null, ownerInstance)
+        }
+        const el = document.createElement(vnode.type)
+        const props = vnode.props || {}
+        for (const [k, val] of Object.entries(props)) {
+          if (k === 'children' || k === 'key' || val === undefined || val === null) continue
+          if (k === 'ref' && typeof val === 'object') {
+            val.current = el
+          } else if (k === 'className') {
+            el.className = val
+          } else if (k === 'style' && typeof val === 'object') {
+            Object.assign(el.style, val)
+          } else if (k.startsWith('on') && typeof val === 'function') {
+            const ev = k.slice(2).toLowerCase()
+            el.addEventListener(ev, val)
+          } else if (typeof val === 'boolean') {
+            if (val) el.setAttribute(k, '')
+          } else {
+            el.setAttribute(k, String(val))
+          }
+          if (k === 'value' && 'value' in el) el.value = val
+        }
+        if (vnode.type === 'input' && props.type === 'range') {
+          el.addEventListener('input', () => {
+            const group = el.closest('.dpg-control-group')
+            const valEl = group?.querySelector('.dpg-slider-val')
+            if (!valEl) return
+            const unit = el.getAttribute('data-unit') || 'x'
+            const n = Number(el.value)
+            if (unit === '%') valEl.textContent = `${Math.round(n * 100)}%`
+            else if (unit === 'px') valEl.textContent = `${Math.round(n)}px`
+            else valEl.textContent = `${n.toFixed(2)}x`
+          })
+        }
+        if (props.children !== undefined) {
+          el.appendChild(renderTree(props.children, ownerInstance))
+        }
+        return el
+      }
+
+      function mountComponent(Comp, props, hostEl, parentInstance = null) {
+        const instance = {
+          hooks: [],
+          subs: [],
+          effects: [],
+          children: [],
+          disposed: false,
+          pendingRender: false,
+          wrapper: hostEl || document.createElement('div'),
+          rerender: null,
+          scheduleRerender: null,
+        }
+        if (parentInstance) parentInstance.children.push(instance)
+
+        const run = () => {
+          if (instance.disposed) return
+          for (const child of instance.children) {
+            disposeInstance(child)
+            child.disposed = true
+          }
+          instance.children = []
+          for (const unsub of instance.subs) { try { unsub() } catch {} }
+          instance.subs = []
+          instance.effects = []
+
+          const prevComp = currentComp
+          const prevHookIndex = hookIndex
+          hookIndex = 0
+          currentComp = instance
+          let tree
+          try {
+            tree = Comp(props)
+          } finally {
+            currentComp = prevComp
+            hookIndex = prevHookIndex
+          }
+
+          instance.wrapper.innerHTML = ''
+          instance.wrapper.appendChild(renderTree(tree, instance))
+          for (const fn of instance.effects) fn()
+        }
+
+        instance.rerender = run
+        instance.scheduleRerender = () => {
+          if (instance.disposed || instance.pendingRender) return
+          instance.pendingRender = true
+          queueMicrotask(() => {
+            instance.pendingRender = false
+            if (!instance.disposed) run()
+          })
+        }
+
+        if (!hostEl) instance.wrapper.style.display = 'contents'
+        run()
+        return instance.wrapper
+      }
+
+      return {
+        createElement(type, props, ...children) {
+          const flat = children.length === 1 ? children[0] : children.length > 1 ? children.flat() : undefined
+          return { type, props: { ...(props || {}), ...(flat !== undefined ? { children: flat } : {}) } }
+        },
+        useState(initial) {
+          const comp = currentComp
+          const idx = hookIndex++
+          if (!comp.hooks[idx]) {
+            comp.hooks[idx] = { value: typeof initial === 'function' ? initial() : initial }
+          }
+          const setter = (next) => {
+            const val = typeof next === 'function' ? next(comp.hooks[idx].value) : next
+            if (!Object.is(val, comp.hooks[idx].value)) {
+              comp.hooks[idx].value = val
+              comp.scheduleRerender()
+            }
+          }
+          return [comp.hooks[idx].value, setter]
+        },
+        useRef(initial) {
+          const comp = currentComp
+          const idx = hookIndex++
+          if (!comp.hooks[idx]) comp.hooks[idx] = { current: initial }
+          return comp.hooks[idx]
+        },
+        useEffect(fn, deps) {
+          const comp = currentComp
+          const idx = hookIndex++
+          const prev = comp.hooks[idx]
+          const changed = !prev || !deps || deps.some((d, i) => !Object.is(d, prev.deps?.[i]))
+          if (changed) {
+            if (typeof prev?.cleanup === 'function') {
+              try { prev.cleanup() } catch {}
+              prev.cleanup = null
+            }
+            const entry = { deps, cleanup: null }
+            comp.hooks[idx] = entry
+            comp.effects.push(() => {
+              const c = fn()
+              entry.cleanup = typeof c === 'function' ? c : null
+            })
+          }
+        },
+        useSyncExternalStore(subscribe, getSnapshot) {
+          const comp = currentComp
+          const unsub = subscribe(() => comp.scheduleRerender())
+          comp.subs.push(unsub)
+          return getSnapshot()
+        },
+        renderRoot(Comp, container) {
+          mountComponent(Comp, {}, container)
+        },
+      }
+    })()
+
+    let previewSettings = null
+    const origFetch = window.fetch.bind(window)
+    window.fetch = async (url, init) => {
+      if (String(url).includes('api/powertools-glow.settings')) {
+        if (init?.method === 'POST') previewSettings = JSON.parse(init.body)
+        return new Response(JSON.stringify(previewSettings || {}), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return origFetch(url, init)
+    }
+
+    let loadedPlugin = null
+    window.__ModuleLoader__ = {
+      load(mod) {
+        loadedPlugin = mod.factory((id) => {
+          if (id === 'react') return MiniReact
+          throw new Error('Unknown module: ' + id)
+        })
+      },
+    }
+
+    const statusListeners = new Set()
+    const sessionListListeners = new Set()
+    const bindingListeners = new Set()
+    const sessionStatuses = new Map([
+      ['run-1', { running: true }],
+      ['wait-1', { running: false, pendingInteraction: { kind: 'approval' } }],
+      ['idle-1', { running: false }],
+    ])
+    const mockSessionsById = {
+      'run-1': { id: 'run-1', running: true, retainedBy: { mainView: 1 } },
+      'wait-1': { id: 'wait-1', running: false, retainedBy: { mainView: 0 } },
+      'idle-1': { id: 'idle-1', running: false, retainedBy: { mainView: 0 } },
+    }
+    let mainSessionSnap = {
+      running: true,
+    }
+    let mainEventsSnap = {
+      entries: [
+        { type: 'event', event: { seq: 1, type: 'turn/start' } },
+        { type: 'transient', event: { seq: 1, type: 'assistant/live-chunk', data: { chunk: { type: 'reasoning-delta', index: 0, text: '正在分析…' } } } },
+      ],
+    }
+
+    const mainBinding = {
+      session: {
+        getSnapshot: () => mainSessionSnap,
+        subscribe(fn) { bindingListeners.add(fn); return () => bindingListeners.delete(fn) },
+      },
+      eventSource: {
+        getSnapshot: () => mainEventsSnap,
+        subscribe(fn) { bindingListeners.add(fn); return () => bindingListeners.delete(fn) },
+      },
+    }
+
+    const mockStatusSvc = {
+      getSnapshot: () => sessionStatuses,
+      subscribe(fn) { statusListeners.add(fn); return () => statusListeners.delete(fn) },
+    }
+    const mockSessionsSvc = {
+      list: {
+        getSnapshot: () => ({ byId: mockSessionsById }),
+        subscribe(fn) { sessionListListeners.add(fn); return () => sessionListListeners.delete(fn) },
+      },
+      binding(id) {
+        return id === 'run-1' ? mainBinding : null
+      },
+    }
+
+    const registeredSections = []
+    const mockCtx = {
+      get(name) {
+        if (name === 'sessions') return mockSessionsSvc
+        if (name === 'uiSession.sessionStatus') return mockStatusSvc
+        return undefined
+      },
+      slots: {
+        inject(name, factory) { return factory() },
+        register(meta, Component) {
+          if (meta.name === 'settings.section') registeredSections.push(Component)
+          return () => {}
+        },
+      },
+      effect(fn) { return fn() || (() => {}) },
+      on() { return () => {} },
+    }
+
+    window.__dshBootPreview = () => {
+      loadedPlugin.apply(mockCtx)
+      if (registeredSections[0]) {
+        MiniReact.renderRoot(registeredSections[0], document.getElementById('settings-mount'))
+      }
+
+      const modeConfig = {
+        solving: {
+          label: '思考推演',
+          runningText: '正在思考推演…',
+          running: true,
+          pending: null,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+            { type: 'transient', event: { seq: 1, type: 'assistant/live-chunk', data: { chunk: { type: 'reasoning-delta', index: 0, text: '分析中' } } } },
+          ],
+        },
+        searching: {
+          label: '检索查阅',
+          runningText: '正在读取与检索文件…',
+          running: true,
+          pending: null,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+            { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'c-read', name: 'read_file' } } },
+          ],
+        },
+        working: {
+          label: '工具执行',
+          runningText: '正在调用修改与命令工具…',
+          running: true,
+          pending: null,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+            { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'c-bash', name: 'fl_bash' } } },
+          ],
+        },
+        composing: {
+          label: '生成回复',
+          runningText: '正在流式生成回复…',
+          running: true,
+          pending: null,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+            { type: 'transient', event: { seq: 1, type: 'assistant/live-chunk', data: { chunk: { type: 'text-delta', index: 1, text: '好的，这里为你整理方案…' } } } },
+          ],
+        },
+        connecting: {
+          label: '协作连接',
+          runningText: '正在调度 MCP 与外部工具…',
+          running: true,
+          pending: null,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+            { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'c-mcp', name: 'mcp__argus__list_services' } } },
+          ],
+        },
+        waiting: {
+          label: '待确认',
+          runningText: '等待工具执行审批…',
+          running: false,
+          pending: { kind: 'approval' },
+          completed: false,
+          blank: false,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+          ],
+        },
+        complete: {
+          label: '已完成',
+          runningText: '',
+          running: false,
+          pending: null,
+          completed: true,
+          blank: false,
+          entries: [
+            { type: 'event', event: { seq: 1, type: 'turn/start' } },
+            { type: 'event', event: { seq: 2, type: 'turn/end', data: { reason: { kind: 'complete' } } } },
+          ],
+        },
+        idle: {
+          label: '空闲',
+          runningText: '',
+          running: false,
+          pending: null,
+          completed: false,
+          blank: true,
+          entries: [],
+        },
+      }
+
+      const setMode = (mode) => {
+        const cfg = modeConfig[mode]
+        sessionStatuses.set('run-1', cfg.pending
+          ? { running: false, pendingInteraction: cfg.pending }
+          : { running: cfg.running, completionUnread: Boolean(cfg.completed) })
+        mockSessionsById['run-1'] = { ...mockSessionsById['run-1'], running: cfg.running, blank: Boolean(cfg.blank) }
+        mainSessionSnap = { running: cfg.running }
+        mainEventsSnap = { entries: cfg.entries }
+        document.getElementById('meta-run-1').textContent = cfg.label
+
+        const composerCardEl = document.getElementById('mock-composer-card')
+        const takeoverEl = document.getElementById('mock-takeover')
+        if (mode === 'waiting') {
+          composerCardEl.style.display = 'none'
+          takeoverEl.style.display = ''
+        } else {
+          composerCardEl.style.display = ''
+          takeoverEl.style.display = 'none'
+        }
+
+        const runningRow = document.getElementById('mock-running-row')
+        if (cfg.running) {
+          runningRow.removeAttribute('hidden')
+          document.getElementById('running-text').textContent = cfg.runningText
+        } else {
+          runningRow.setAttribute('hidden', '')
+        }
+
+        for (const id of Object.keys(modeConfig)) {
+          document.getElementById(`st-${id}`).dataset.active = String(id === mode)
+        }
+        for (const fn of [...statusListeners]) fn()
+        for (const fn of [...sessionListListeners]) fn()
+        for (const fn of [...bindingListeners]) fn()
+      }
+
+      for (const id of Object.keys(modeConfig)) {
+        document.getElementById(`st-${id}`).onclick = () => setMode(id)
+      }
+      document.getElementById('toggle-theme').onclick = () => {
+        if (document.body.hasAttribute('data-ds-dark-theme')) {
+          document.body.removeAttribute('data-ds-dark-theme')
+        } else {
+          document.body.setAttribute('data-ds-dark-theme', '')
+        }
+      }
+      for (const row of document.querySelectorAll('.sb-row')) {
+        row.onclick = () => {
+          for (const other of document.querySelectorAll('.sb-row')) {
+            other.setAttribute('aria-selected', String(other === row))
+          }
+        }
+      }
+    }
+  </script>
+  <script src="./client.js"></script>
+  <script>window.__dshBootPreview()</script>
+</body>
+</html>

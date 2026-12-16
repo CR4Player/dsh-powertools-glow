@@ -1,0 +1,632 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { apply as applyHost, DEFAULT_SETTINGS, sanitizeSettings } from '../index.js'
+
+function createMockHostContext(extraServices = {}) {
+  const routes = new Map()
+  const cleanups = []
+
+  const rawCtx = {
+    effect(fn) {
+      const dispose = fn()
+      if (typeof dispose === 'function') cleanups.push(dispose)
+      return dispose
+    },
+    get(service) {
+      if (service === 'connection') {
+        return {
+          fetch: {
+            register(entry) {
+              routes.set(entry.path, entry)
+              return () => routes.delete(entry.path)
+            },
+          },
+        }
+      }
+      if (service in extraServices) return extraServices[service]
+      return undefined
+    },
+  }
+
+  const ctx = new Proxy(rawCtx, {
+    get(target, prop, receiver) {
+      if (prop in target) return Reflect.get(target, prop, receiver)
+      throw new Error(`cannot get property "${String(prop)}" without inject`)
+    },
+  })
+
+  return {
+    ctx,
+    routes,
+    dispose() {
+      while (cleanups.length > 0) cleanups.pop()()
+    },
+  }
+}
+
+test('sanitizeSettings clamps numeric ranges and rejects invalid enums', () => {
+  const sanitized = sanitizeSettings({
+    enabled: false,
+    composerPalette: 'invalid-palette',
+    composerSpeed: 99,
+    composerThickness: 0.01,
+    sidebarStyle: 'bad-style',
+    sidebarPalette: 'neon',
+    sidebarSpeed: 'nan',
+    orbEnabled: false,
+    orbPlacement: 'bad-placement',
+    orbOpacity: 0.01,
+    orbSize: 999,
+    alwaysPreview: true,
+  })
+
+  assert.deepEqual(sanitized, {
+    enabled: false,
+    composerBeam: true,
+    composerPalette: 'gemini',
+    composerSpeed: 2,
+    composerThickness: 0.25,
+    sidebarBeam: true,
+    sidebarStyle: 'pulse-inner',
+    sidebarPalette: 'neon',
+    sidebarSpeed: 1,
+    orbEnabled: false,
+    orbPlacement: 'composer-center',
+    orbOpacity: 0.1,
+    orbSize: 110,
+    alwaysPreview: true,
+  })
+})
+
+test('host settings GET/POST persists atomically and validates payloads', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-powertools-glow-test-'))
+  const settingsPath = join(tempDir, 'settings.json')
+
+  try {
+    const host1 = createMockHostContext()
+    applyHost(host1.ctx, { settingsPath })
+
+    const route = host1.routes.get('/api/powertools-glow.settings')
+    assert.ok(route)
+
+    const initialRes = await route.fetch(new Request('http://localhost/api/powertools-glow.settings'))
+    assert.equal(initialRes.status, 200)
+    assert.deepEqual(await initialRes.json(), DEFAULT_SETTINGS)
+
+    const badJsonRes = await route.fetch(new Request('http://localhost/api/powertools-glow.settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-json',
+    }))
+    assert.equal(badJsonRes.status, 400)
+
+    const arrayRes = await route.fetch(new Request('http://localhost/api/powertools-glow.settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify([1, 2, 3]),
+    }))
+    assert.equal(arrayRes.status, 400)
+
+    const updateRes = await route.fetch(new Request('http://localhost/api/powertools-glow.settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        composerPalette: 'aurora',
+        composerSpeed: 1.5,
+        sidebarStyle: 'pulse-outside',
+        alwaysPreview: true,
+      }),
+    }))
+    assert.equal(updateRes.status, 200)
+    const updated = await updateRes.json()
+    assert.equal(updated.composerPalette, 'aurora')
+    assert.equal(updated.composerSpeed, 1.5)
+    assert.equal(updated.sidebarStyle, 'pulse-outside')
+    assert.equal(updated.alwaysPreview, true)
+
+    const persisted = JSON.parse(readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(persisted, updated)
+    host1.dispose()
+
+    const host2 = createMockHostContext()
+    applyHost(host2.ctx, { settingsPath })
+    const reloadRes = await host2.routes.get('/api/powertools-glow.settings').fetch(
+      new Request('http://localhost/api/powertools-glow.settings'),
+    )
+    assert.deepEqual(await reloadRes.json(), updated)
+    host2.dispose()
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('host resolves dshHomePath as a DSH 0.3.0 function when profileContext is absent', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-powertools-glow-home-'))
+  try {
+    const host = createMockHostContext({
+      dshHomePath: () => tempDir,
+    })
+    applyHost(host.ctx, {})
+    const route = host.routes.get('/api/powertools-glow.settings')
+    const res = await route.fetch(new Request('http://localhost/api/powertools-glow.settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sidebarStyle: 'sweep' }),
+    }))
+    assert.equal(res.status, 200)
+    const expectedPath = join(tempDir, 'profiles', 'desktop', 'plugin-data', 'dsh-powertools-glow', 'settings.json')
+    const saved = JSON.parse(readFileSync(expectedPath, 'utf8'))
+    assert.equal(saved.sidebarStyle, 'sweep')
+    host.dispose()
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('client loads into __ModuleLoader__, registers settings.section, syncs sidebar rows, and disposes cleanly', async () => {
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const headStyles = []
+  const docAttrs = new Map()
+  const docStyles = new Map()
+  const sidebarRows = []
+  const statusListeners = new Set()
+
+  const makeDomEl = (tag, initialAttrs = {}, rect = { width: 420, height: 90, top: 0, left: 0, bottom: 90, right: 420 }) => {
+    const attrs = new Map(Object.entries(initialAttrs))
+    const children = []
+    const el = {
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      parentElement: null,
+      children,
+      style: {
+        setProperty: () => {},
+        getPropertyValue: () => '',
+        removeProperty: () => {},
+      },
+      className: '',
+      textContent: '',
+      classList: {
+        contains: (cls) => String(el.className || '').split(/\s+/).includes(cls),
+      },
+      get firstChild() { return children[0] ?? null },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      hasAttribute: (k) => attrs.has(k),
+      removeAttribute: (k) => attrs.delete(k),
+      appendChild: (node) => {
+        node.parentElement = el
+        children.push(node)
+        return node
+      },
+      insertBefore: (node, ref) => {
+        node.parentElement = el
+        const idx = ref ? children.indexOf(ref) : -1
+        if (idx >= 0) children.splice(idx, 0, node)
+        else children.unshift(node)
+        return node
+      },
+      remove() {
+        this.isConnected = false
+        if (this.parentElement) {
+          const i = this.parentElement.children.indexOf(this)
+          if (i >= 0) this.parentElement.children.splice(i, 1)
+          this.parentElement = null
+        }
+        const idx = headStyles.indexOf(this)
+        if (idx >= 0) headStyles.splice(idx, 1)
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => rect,
+      closest: () => null,
+      querySelector: (sel) => el.querySelectorAll(sel)[0] ?? null,
+      querySelectorAll: (sel) => {
+        const hits = []
+        const walk = (list) => {
+          for (const c of list) {
+            if (!c || typeof c !== 'object') continue
+            if (sel.includes('data-dpg-sb-layer') && c.getAttribute?.('data-dpg-sb-layer') === 'true') hits.push(c)
+            else if (sel.includes('data-dcu-glass-composer-surface') && c.hasAttribute?.('data-dcu-glass-composer-surface')) hits.push(c)
+            else if (sel.includes('runningContent') && String(c.className || '').includes('runningContent')) hits.push(c)
+            if (Array.isArray(c.children)) walk(c.children)
+          }
+        }
+        walk(children)
+        return hits
+      },
+    }
+    return el
+  }
+
+  const rowRun = makeDomEl('div', { 'data-row-key': 'session:s-run', 'aria-selected': 'true' })
+  const rowWait = makeDomEl('div', { 'data-row-key': 'session:s-wait', 'aria-selected': 'false' })
+  const rowIdle = makeDomEl('div', { 'data-row-key': 'session:s-idle', 'aria-selected': 'false' })
+  sidebarRows.push(rowRun, rowWait, rowIdle)
+
+  const composerCard = makeDomEl('div', { 'data-composer-card': 'true' }, { width: 520, height: 96, top: 0, left: 0, bottom: 96, right: 520 })
+  const approvalWrap = makeDomEl('div', { 'data-approval-key': 'req-1' })
+  const approvalCard = makeDomEl('div', {}, { width: 520, height: 140, top: 0, left: 0, bottom: 140, right: 520 })
+  approvalWrap.appendChild(approvalCard)
+  const questionWrap = makeDomEl('div', { 'data-question-key': 'q-1' })
+  const questionCard = makeDomEl('section', {}, { width: 520, height: 180, top: 0, left: 0, bottom: 180, right: 520 })
+  questionWrap.appendChild(questionCard)
+  const headerEl = makeDomEl('header', { 'data-window-drag': '' })
+  const headerActions = makeDomEl('div', { 'data-slot': 'conversation.session.header.actions' })
+  headerEl.appendChild(headerActions)
+  const runningRow = makeDomEl('div', { 'data-chat-running': 'true' })
+  const runningContent = makeDomEl('span')
+  runningContent.className = 'runningContent'
+  runningRow.appendChild(runningContent)
+
+  const makeNode = (tag) => makeDomEl(tag)
+
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    fetch: globalThis.fetch,
+  }
+
+  let loadedModule = null
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useRef: (v) => ({ current: v }),
+    useEffect: () => {},
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+  }
+
+  try {
+    globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0)
+    globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
+    let serverMockSettings = { ...DEFAULT_SETTINGS }
+    globalThis.fetch = async (_url, init) => {
+      if (init?.method === 'POST' && init.body) {
+        serverMockSettings = JSON.parse(init.body)
+      }
+      return new Response(JSON.stringify(serverMockSettings), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    globalThis.document = {
+      documentElement: {
+        lang: 'zh',
+        getAttribute: (k) => docAttrs.get(k) ?? null,
+        setAttribute: (k, v) => docAttrs.set(k, String(v)),
+        removeAttribute: (k) => docAttrs.delete(k),
+        style: {
+          getPropertyValue: (k) => docStyles.get(k) ?? '',
+          setProperty: (k, v) => docStyles.set(k, String(v)),
+          removeProperty: (k) => docStyles.delete(k),
+        },
+      },
+      body: {
+        hasAttribute: (k) => k === 'data-ds-dark-theme',
+      },
+      head: {
+        appendChild: (node) => { headStyles.push(node); return node },
+      },
+      hidden: false,
+      hasFocus: () => true,
+      getElementById: (id) => headStyles.find((s) => s.id === id) ?? null,
+      createElement: makeNode,
+      createElementNS: (_ns, tag) => makeNode(tag),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      querySelector: (sel) => globalThis.document.querySelectorAll(sel)[0] ?? null,
+      querySelectorAll: (sel) => {
+        if (sel.includes('data-row-key^="session:"')) return sidebarRows
+        if (sel.includes('data-dpg-sb-running="true"')) {
+          return sidebarRows.filter((r) => r.getAttribute('data-dpg-sb-running') === 'true')
+        }
+        if (sel.includes('data-composer-card')) return [composerCard]
+        if (sel.includes('data-approval-key')) return [approvalWrap]
+        if (sel.includes('data-question-key')) return [questionWrap]
+        if (sel.includes('conversation.session.header.actions')) return [headerActions]
+        if (sel.includes('data-window-drag')) return [headerEl]
+        if (sel.includes('data-chat-running')) return [runningRow]
+        return []
+      },
+    }
+    globalThis.window = {
+      __ModuleLoader__: {
+        load(entry) { loadedModule = entry },
+      },
+      localStorage: {
+        getItem: () => null,
+        setItem: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }
+
+    const fn = new Function(clientSource)
+    fn()
+    assert.ok(loadedModule)
+    assert.equal(loadedModule.id, '@local/dsh-powertools-glow')
+
+    const plugin = loadedModule.factory((id) => {
+      if (id === 'react') return mockReact
+      throw new Error(`Unexpected require: ${id}`)
+    })
+    assert.deepEqual(plugin.inject, ['slots'])
+
+    const registeredSlots = []
+    const cleanups = []
+    const statusMap = new Map([
+      ['s-run', { running: true }],
+      ['s-wait', { running: false, pendingInteraction: { kind: 'approval' } }],
+      ['s-idle', { running: false }],
+    ])
+
+    const rawCtx = {
+      slots: {
+        inject: (_name, cb) => cb(),
+        register: (meta, comp) => {
+          registeredSlots.push({ meta, comp })
+          return () => {}
+        },
+      },
+      get: (name) => {
+        if (name === 'uiSession.sessionStatus') {
+          return {
+            getSnapshot: () => statusMap,
+            subscribe: (cb) => { statusListeners.add(cb); return () => statusListeners.delete(cb) },
+          }
+        }
+        if (name === 'sessions') {
+          return {
+            list: {
+              getSnapshot: () => ({
+                byId: {
+                  's-run': { id: 's-run', running: true, retainedBy: { mainView: 1 } },
+                  's-wait': { id: 's-wait', running: false },
+                  's-idle': { id: 's-idle', running: false },
+                },
+              }),
+              subscribe: () => () => {},
+            },
+          }
+        }
+        return undefined
+      },
+      effect: (cb) => {
+        const d = cb()
+        if (typeof d === 'function') cleanups.push(d)
+        return d
+      },
+      on: () => () => {},
+    }
+    const ctx = new Proxy(rawCtx, {
+      get(target, prop, receiver) {
+        if (prop in target) return Reflect.get(target, prop, receiver)
+        throw new Error(`cannot get property "${String(prop)}" without inject`)
+      },
+    })
+
+    plugin.apply(ctx)
+    assert.equal(registeredSlots.length, 1)
+    assert.equal(registeredSlots[0].meta.name, 'settings.section')
+    assert.equal(registeredSlots[0].meta.id, 'dsh-powertools-glow')
+    assert.equal(headStyles.length, 1)
+
+    // Verify sidebar rows stamped according to status
+    assert.equal(rowRun.getAttribute('data-dpg-sb-running'), 'true')
+    assert.equal(rowRun.getAttribute('data-dpg-sb-state'), 'running')
+    assert.equal(rowRun.children.length, 1)
+
+    assert.equal(rowWait.getAttribute('data-dpg-sb-running'), 'true')
+    assert.equal(rowWait.getAttribute('data-dpg-sb-state'), 'waiting')
+    assert.equal(rowWait.children.length, 1)
+
+    assert.equal(rowIdle.getAttribute('data-dpg-sb-running'), null)
+    assert.equal(rowIdle.children.length, 0)
+
+    let notifyCount = 0
+    let activeUnsub = null
+    const findVNode = (node, pred) => {
+      if (!node || typeof node !== 'object') return null
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findVNode(item, pred)
+          if (hit) return hit
+        }
+        return null
+      }
+      if (pred(node)) return node
+      return findVNode(node.children, pred) || findVNode(node.props?.children, pred)
+    }
+
+    const SettingsComp = registeredSlots[0].comp
+    let capturedSub = null
+    const prevUseSync = mockReact.useSyncExternalStore
+    mockReact.useSyncExternalStore = (sub, getSnap) => {
+      capturedSub = sub
+      return getSnap()
+    }
+    const vdom = SettingsComp()
+    mockReact.useSyncExternalStore = prevUseSync
+
+    assert.equal(typeof capturedSub, 'function')
+    const resubscribeListener = () => {
+      notifyCount += 1
+      assert.ok(notifyCount < 10, `infinite store notification loop detected: ${notifyCount}`)
+      activeUnsub?.()
+      activeUnsub = capturedSub(resubscribeListener)
+    }
+    activeUnsub = capturedSub(resubscribeListener)
+
+    const auroraChip = findVNode(vdom, (n) => n.props?.className === 'dpg-chip' && Boolean(findVNode(n.children, (c) => c?.props?.paletteKey === 'aurora')))
+    assert.ok(auroraChip, 'expected aurora palette chip in settings VDOM')
+    auroraChip.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    activeUnsub?.()
+    assert.ok(notifyCount >= 1 && notifyCount <= 3, `expected bounded notifications, got ${notifyCount}`)
+
+    assert.equal(docAttrs.get('data-dpg-sb-style'), 'pulse-inner')
+    assert.equal(docAttrs.get('data-dpg-sb-palette'), 'aurora')
+
+    // Verify default composer-center orb mounted on composerCard, while takeover cards keep beam only (no orb)
+    assert.equal(composerCard.getAttribute('data-dpg-composer-orb-active'), 'true')
+    assert.ok(composerCard.children.some((c) => c.className === 'dpg-composer-orb-layer'))
+    assert.equal(approvalCard.getAttribute('data-dpg-composer-host'), 'true')
+    assert.equal(approvalCard.getAttribute('data-dpg-composer-orb-active'), null)
+    assert.equal(approvalCard.children.some((c) => c.className === 'dpg-composer-orb-layer'), false)
+    assert.equal(questionCard.getAttribute('data-dpg-composer-host'), 'true')
+    assert.equal(questionCard.getAttribute('data-dpg-composer-orb-active'), null)
+    assert.equal(questionCard.children.some((c) => c.className === 'dpg-composer-orb-layer'), false)
+
+    // Switch orb placement to header and verify composer orb cleans up and header pill mounts
+    const headerChip = findVNode(vdom, (n) => n.props?.className === 'dpg-chip' && n.children?.includes?.('会话标题栏'))
+    assert.ok(headerChip, 'expected header placement chip in settings VDOM')
+    headerChip.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(composerCard.getAttribute('data-dpg-composer-orb-active'), null)
+    assert.equal(headerEl.children[0]?.className, 'dpg-header-orb-pill')
+    assert.equal(headerEl.children[0]?.children.length, 1)
+    assert.equal(headerEl.children[0]?.children[0]?.className, 'dpg-orb-wrap')
+
+    // Switch orb placement to status-line and verify runningIcon suppression slot mounts
+    const statusLineChip = findVNode(vdom, (n) => n.props?.className === 'dpg-chip' && n.children?.includes?.('状态行 (替换鲸鱼尾)'))
+    assert.ok(statusLineChip, 'expected status-line placement chip in settings VDOM')
+    statusLineChip.props.onClick()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(runningRow.getAttribute('data-dpg-orb-status-active'), 'true')
+    assert.ok(runningContent.children.some((c) => c.className === 'dpg-status-orb-slot'))
+    assert.equal(headerEl.children.some((c) => c.className === 'dpg-header-orb-pill'), false)
+
+    // Verify LiveMiniPreview includes the '已完成' terminal state pill
+    const previewVNode = findVNode(vdom, (n) => typeof n.type === 'function' && n.props?.t)
+    assert.ok(previewVNode, 'expected LiveMiniPreview vnode')
+    const previewTree = previewVNode.type(previewVNode.props)
+    const completePreviewBtn = findVNode(previewTree, (n) => n.props?.className === 'dpg-preview-mode-btn' && n.children?.includes?.('已完成'))
+    assert.ok(completePreviewBtn, 'expected 已完成 mode button in LiveMiniPreview')
+
+    // Dispose lifecycle and verify clean teardown
+    while (cleanups.length > 0) cleanups.pop()()
+    assert.equal(headStyles.length, 0)
+    assert.equal(rowRun.getAttribute('data-dpg-sb-running'), null)
+    assert.equal(runningRow.getAttribute('data-dpg-orb-status-active'), null)
+    assert.equal(composerCard.getAttribute('data-dpg-composer-orb-active'), null)
+    assert.equal(approvalCard.getAttribute('data-dpg-composer-orb-active'), null)
+    assert.equal(approvalCard.getAttribute('data-dpg-composer-host'), null)
+    assert.equal(questionCard.getAttribute('data-dpg-composer-orb-active'), null)
+    assert.equal(questionCard.getAttribute('data-dpg-composer-host'), null)
+    assert.equal(docAttrs.size, 0)
+
+    // Unit-test resolveDshOrbMode & extractEventSignals across real DSH events
+    const { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother } = plugin._internals
+    assert.equal(resolveDshOrbMode({ running: false }), null)
+    assert.equal(resolveDshOrbMode({ running: false, completed: true }), 'complete')
+    assert.equal(resolveDshOrbMode({ running: false, failed: true }), 'error')
+    assert.equal(resolveDshOrbMode({ running: false, pendingInteraction: { kind: 'approval' } }), 'breathing')
+    assert.equal(resolveDshOrbMode({ running: true, retrying: true }), 'connecting')
+    assert.equal(resolveDshOrbMode({ running: true, runningCalls: [{ name: 'read_file' }] }), 'searching')
+    assert.equal(resolveDshOrbMode({ running: true, runningCalls: [{ name: 'edit_file' }] }), 'working')
+    assert.equal(resolveDshOrbMode({ running: true, runningCalls: [{ name: 'invoke_subagent' }] }), 'connecting')
+    assert.equal(resolveDshOrbMode({ running: true, runningCalls: [{ name: 'mcp__argus__list_services' }] }), 'connecting')
+    assert.equal(resolveDshOrbMode({ running: true, partialBlocks: [{ kind: 'reasoning', text: 'thinking' }] }), 'solving')
+    assert.equal(resolveDshOrbMode({ running: true, partialBlocks: [{ kind: 'text', text: 'replying' }] }), 'composing')
+
+    // Streaming tool-call-delta keeps initial tool name across subsequent argument deltas
+    const streamMcpSig = extractEventSignals([
+      { type: 'event', event: { seq: 1, type: 'turn/start' } },
+      { type: 'transient', event: { seq: 1, type: 'assistant/live-chunk', data: { chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', name: 'mcp__argus__list_services', argumentsDelta: '{' } } } },
+      { type: 'transient', event: { seq: 1, type: 'assistant/live-chunk', data: { chunk: { type: 'tool-call-delta', index: 0, id: 'call-1', argumentsDelta: '}' } } } },
+    ])
+    assert.equal(streamMcpSig.streamingKind, 'tool-call')
+    assert.equal(streamMcpSig.streamingToolName, 'mcp__argus__list_services')
+    assert.equal(resolveDshOrbMode({ running: true, ...streamMcpSig }), 'connecting')
+
+    // Fresh turn before first model chunk is awaiting model -> connecting
+    const freshSig = extractEventSignals([{ type: 'event', event: { seq: 1, type: 'turn/start' } }])
+    assert.equal(freshSig.awaitingModel, true)
+    assert.equal(resolveDshOrbMode({ running: true, ...freshSig }), 'connecting')
+
+    // Concurrent tool/call tracking + removal on tool/result -> awaitingModel (connecting) -> reasoning-delta (solving)
+    const concurrentEntries = [
+      { type: 'event', event: { seq: 1, type: 'turn/start' } },
+      { type: 'transient', event: { seq: 1, type: 'assistant/live-chunk', data: { chunk: { type: 'tool-call-delta', index: 0, id: 'c2', name: 'fl_bash', argumentsDelta: '{}' } } } },
+      { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'c1', name: 'mcp__argus__list_services' } } },
+      { type: 'event', event: { seq: 3, type: 'tool/call', data: { callId: 'c2', name: 'fl_bash' } } },
+    ]
+    assert.equal(resolveDshOrbMode({ running: true, ...extractEventSignals(concurrentEntries) }), 'connecting')
+    concurrentEntries.push({ type: 'event', event: { seq: 4, type: 'tool/result', data: { message: { source: { callId: 'c1' } } } } })
+    assert.equal(resolveDshOrbMode({ running: true, ...extractEventSignals(concurrentEntries) }), 'working')
+    concurrentEntries.push({ type: 'event', event: { seq: 5, type: 'tool/result', data: { message: { source: { callId: 'c2' } } } } })
+    const postToolSig = extractEventSignals(concurrentEntries)
+    assert.equal(postToolSig.awaitingModel, true)
+    assert.equal(resolveDshOrbMode({ running: true, ...postToolSig }), 'connecting')
+    concurrentEntries.push({ type: 'transient', event: { seq: 5, type: 'assistant/live-chunk', data: { chunk: { type: 'reasoning-delta', index: 0, text: 'analyzing' } } } })
+    const nextThinkSig = extractEventSignals(concurrentEntries)
+    assert.equal(nextThinkSig.awaitingModel, false)
+    assert.equal(resolveDshOrbMode({ running: true, ...nextThinkSig }), 'solving')
+
+    // read_file durable call & PTC subcall dispatch lifecycle
+    assert.equal(resolveDshOrbMode({
+      running: true,
+      ...extractEventSignals([
+        { type: 'event', event: { seq: 1, type: 'turn/start' } },
+        { type: 'event', event: { seq: 2, type: 'tool/call', data: { callId: 'r1', name: 'read_file' } } },
+      ]),
+    }), 'searching')
+    const ptcEntries = [
+      { type: 'event', event: { seq: 1, type: 'turn/start' } },
+      { type: 'event', event: { seq: 2, type: 'tool/ptc-dispatch-start', data: { subCallId: 'sub1', name: 'mcp__ssh-mcp__ssh_exec' } } },
+    ]
+    assert.equal(resolveDshOrbMode({ running: true, ...extractEventSignals(ptcEntries) }), 'connecting')
+    ptcEntries.push({ type: 'event', event: { seq: 3, type: 'tool/ptc-dispatch', data: { subCallId: 'sub1' } } })
+    assert.equal(resolveDshOrbMode({ running: true, ...extractEventSignals(ptcEntries) }), 'connecting')
+
+    // Normal vs error turn/end
+    const normalEnd = extractEventSignals([
+      { type: 'event', event: { seq: 1, type: 'turn/start' } },
+      { type: 'event', event: { seq: 2, type: 'turn/end', data: { reason: { kind: 'complete' } } } },
+    ])
+    assert.equal(normalEnd.hasTurnEnd, true)
+    assert.equal(normalEnd.turnFailed, false)
+    const errEnd = extractEventSignals([
+      { type: 'event', event: { seq: 1, type: 'turn/start' } },
+      { type: 'event', event: { seq: 2, type: 'turn/end', data: { reason: { kind: 'error' } } } },
+    ])
+    assert.equal(errEnd.hasTurnEnd, true)
+    assert.equal(errEnd.turnFailed, true)
+
+    // Unit-test createOrbModeSmoother anti-flicker & dwell rules with deterministic clock
+    let clock = 1000
+    const smoother = createOrbModeSmoother({ minDwellMs: 900, returnToSolvingDelayMs: 180, now: () => clock })
+    assert.deepEqual(smoother.evaluate('solving'), { mode: 'solving', nextCheckMs: 0 })
+    clock += 20
+    assert.deepEqual(smoother.evaluate('searching'), { mode: 'searching', nextCheckMs: 0 })
+    clock += 80
+    assert.deepEqual(smoother.evaluate('solving'), { mode: 'searching', nextCheckMs: 820 })
+    clock += 819
+    assert.deepEqual(smoother.evaluate('solving'), { mode: 'searching', nextCheckMs: 1 })
+    clock += 1
+    assert.deepEqual(smoother.evaluate('solving'), { mode: 'solving', nextCheckMs: 0 })
+
+    // Inter-tool 100ms gap after dwell expires stays smoothly in working
+    clock += 50
+    assert.deepEqual(smoother.evaluate('working'), { mode: 'working', nextCheckMs: 0 })
+    clock += 1000
+    assert.deepEqual(smoother.evaluate('solving'), { mode: 'working', nextCheckMs: 180 })
+    clock += 100
+    assert.deepEqual(smoother.evaluate('working'), { mode: 'working', nextCheckMs: 0 })
+
+    // Immediate terminal & approval transitions
+    assert.deepEqual(smoother.evaluate('breathing'), { mode: 'breathing', nextCheckMs: 0 })
+    assert.deepEqual(smoother.evaluate('searching'), { mode: 'searching', nextCheckMs: 0 })
+    assert.deepEqual(smoother.evaluate('complete'), { mode: 'complete', nextCheckMs: 0 })
+  } finally {
+    globalThis.window = savedGlobals.window
+    globalThis.document = savedGlobals.document
+    globalThis.requestAnimationFrame = savedGlobals.requestAnimationFrame
+    globalThis.cancelAnimationFrame = savedGlobals.cancelAnimationFrame
+    globalThis.fetch = savedGlobals.fetch
+  }
+})

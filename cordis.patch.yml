@@ -1,0 +1,5 @@
+# Powertools 同款输入框与侧边栏流光插件
+- insert:
+    - id: powertools-glow
+      name: '@local/dsh-powertools-glow'
+      config: {}

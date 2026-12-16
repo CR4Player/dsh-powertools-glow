@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none">
+  <defs>
+    <linearGradient id="dpg-ring" x1="2" y1="2" x2="22" y2="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4285F4"/>
+      <stop offset="25%" stop-color="#9B72CB"/>
+      <stop offset="50%" stop-color="#EB4335"/>
+      <stop offset="75%" stop-color="#FABC05"/>
+      <stop offset="100%" stop-color="#34A853"/>
+    </linearGradient>
+    <radialGradient id="dpg-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#4285F4" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#4285F4" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2.5" y="4.5" width="19" height="15" rx="4.5" fill="url(#dpg-glow)"/>
+  <rect x="2.5" y="4.5" width="19" height="15" rx="4.5" stroke="url(#dpg-ring)" stroke-width="1.8"/>
+  <path d="M7.5 10h6M7.5 13.5h9" stroke="currentColor" stroke-opacity="0.72" stroke-width="1.4" stroke-linecap="round"/>
+</svg>
