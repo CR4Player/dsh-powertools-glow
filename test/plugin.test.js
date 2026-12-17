@@ -257,6 +257,8 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
   const headerEl = makeDomEl('header', { 'data-window-drag': '' })
   const headerActions = makeDomEl('div', { 'data-slot': 'conversation.session.header.actions' })
   headerEl.appendChild(headerActions)
+  const genericHeaderEl = makeDomEl('header', { 'data-window-drag': '' })
+  let sessionHeaderVisible = true
   const runningRow = makeDomEl('div', { 'data-chat-running': 'true' })
   const runningContent = makeDomEl('span')
   runningContent.className = 'runningContent'
@@ -327,8 +329,8 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
         if (sel.includes('data-composer-card')) return [composerCard]
         if (sel.includes('data-approval-key')) return [approvalWrap]
         if (sel.includes('data-question-key')) return [questionWrap]
-        if (sel.includes('conversation.session.header.actions')) return [headerActions]
-        if (sel.includes('data-window-drag')) return [headerEl]
+        if (sel.includes('conversation.session.header.actions')) return sessionHeaderVisible ? [headerActions] : []
+        if (sel.includes('data-window-drag')) return [sessionHeaderVisible ? headerEl : genericHeaderEl]
         if (sel.includes('data-chat-running')) return [runningRow]
         return []
       },
@@ -490,6 +492,16 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
     assert.equal(headerEl.children[0]?.className, 'dpg-header-orb-pill')
     assert.equal(headerEl.children[0]?.children.length, 1)
     assert.equal(headerEl.children[0]?.children[0]?.className, 'dpg-orb-wrap')
+
+    // Regression: non-conversation pages (e.g. Plugins page with generic header[data-window-drag]) must NOT mount orb
+    sessionHeaderVisible = false
+    for (const cb of statusListeners) cb()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(genericHeaderEl.children.length, 0)
+    sessionHeaderVisible = true
+    for (const cb of statusListeners) cb()
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(headerEl.children[0]?.className, 'dpg-header-orb-pill')
 
     // Switch orb placement to status-line and verify runningIcon suppression slot mounts
     const statusLineChip = findVNode(vdom, (n) => n.props?.className === 'dpg-chip' && n.children?.includes?.('状态行 (替换鲸鱼尾)'))

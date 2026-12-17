@@ -3068,11 +3068,11 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           activeOrbMode = 'solving'
         }
 
-        // 2. Sync header orb placement (frameless left-aligned orb before breadcrumbs/title)
+        // 2. Sync header orb placement (frameless left-aligned orb before breadcrumbs/title, session pages only)
         const headerActions = document.querySelector?.('[data-slot="conversation.session.header.actions"]')
-        const headerBar = headerActions?.closest?.('header[data-window-drag]') || document.querySelector?.('header[data-window-drag]')
-        const crumbsNav = headerBar?.querySelector?.('nav')
-        const headerEl = crumbsNav?.parentElement || headerActions?.parentElement || headerBar
+        const headerBar = headerActions?.closest?.('header[data-window-drag]') || null
+        const crumbsNav = headerBar?.querySelector?.('nav') || null
+        const headerEl = crumbsNav?.parentElement || headerActions?.parentElement || null
         if (showOrbGlobal && settings.orbPlacement === 'header' && activeOrbMode && headerEl) {
           if (!headerOrb || !headerOrb.pill.isConnected || headerOrb.host !== headerEl) {
             clearHeaderOrb()
