@@ -532,7 +532,7 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
     assert.equal(docAttrs.size, 0)
 
     // Unit-test resolveDshOrbMode & extractEventSignals across real DSH events
-    const { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget } = plugin._internals
+    const { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget, ORB_SEEDS, ORB_CONN_EDGES, ORB_CONN_PULSE_EDGES } = plugin._internals
     assert.equal(resolveDshOrbMode({ running: false }), null)
     assert.equal(resolveDshOrbMode({ running: false, completed: true }), 'complete')
     assert.equal(resolveDshOrbMode({ running: false, failed: true }), 'error')
@@ -653,6 +653,45 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
     const equatorial = simParticles.filter((p) => Math.abs(p.y) < 0.35)
     const avgHorizRadius = equatorial.reduce((sum, p) => sum + Math.hypot(p.x, p.z), 0) / equatorial.length
     assert.ok(avgHorizRadius > 0.65, `expected spherical working radius > 0.65, got ${avgHorizRadius}`)
+
+    // Regression: connecting hubs & background dust stay balanced across both hemispheres at t=0 and t=120
+    for (const checkT of [0, 120]) {
+      const hubYs = []
+      const bgYs = []
+      for (let i = 0; i < ORB_SEEDS.length; i++) {
+        const pt = orbParticleTarget('connecting', i, checkT)
+        if (ORB_SEEDS[i].isConnHub) hubYs.push(pt.y)
+        else bgYs.push(pt.y)
+      }
+      assert.equal(hubYs.length, 26)
+      assert.equal(bgYs.length, 102)
+      const meanHubY = hubYs.reduce((a, b) => a + b, 0) / hubYs.length
+      assert.ok(Math.abs(meanHubY) < 0.15, `t=${checkT}: hub mean y drifted to ${meanHubY}`)
+      assert.ok(hubYs.filter((y) => y < -0.3).length >= 6, `t=${checkT}: too few upper hubs`)
+      assert.ok(hubYs.filter((y) => y > 0.3).length >= 6, `t=${checkT}: too few lower hubs`)
+      assert.ok(Math.min(...bgYs) < -0.85, `t=${checkT}: bg dust missing upper cap`)
+      assert.ok(Math.max(...bgYs) > 0.85, `t=${checkT}: bg dust missing lower cap`)
+    }
+    assert.ok(ORB_CONN_EDGES.length >= 30 && ORB_CONN_EDGES.length <= 120, `unexpected edge count: ${ORB_CONN_EDGES.length}`)
+    assert.equal(ORB_CONN_PULSE_EDGES.length, 6)
+    const pulseMidYs = ORB_CONN_PULSE_EDGES.map(([ia, ib]) => (ORB_SEEDS[ia].hubFy + ORB_SEEDS[ib].hubFy) * 0.5)
+    assert.ok(pulseMidYs.some((y) => y < -0.2), `pulse edges missing upper hemisphere: ${pulseMidYs}`)
+    assert.ok(pulseMidYs.some((y) => y > 0.2), `pulse edges missing lower hemisphere: ${pulseMidYs}`)
+
+    // Regression: complete ring has exactly 42 evenly spaced dots (no 12 o'clock seam pinch)
+    const completeDots = []
+    for (let i = 0; i < ORB_SEEDS.length; i++) {
+      const pt = orbParticleTarget('complete', i, 1.2)
+      if (pt.a > 0.5) completeDots.push(pt)
+    }
+    assert.equal(completeDots.length, 42)
+    const ringGaps = completeDots.map((p, idx) => {
+      const q = completeDots[(idx + 1) % completeDots.length]
+      return Math.hypot(p.x - q.x, p.y - q.y, p.z - q.z)
+    })
+    const minGap = Math.min(...ringGaps)
+    const maxGap = Math.max(...ringGaps)
+    assert.ok(maxGap / minGap < 1.05, `complete ring spacing uneven: min=${minGap}, max=${maxGap}`)
   } finally {
     globalThis.window = savedGlobals.window
     globalThis.document = savedGlobals.document

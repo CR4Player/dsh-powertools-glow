@@ -1998,11 +1998,25 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
     }
 
     const ORB_N = 128
+    const ORB_CONN_HUB_COUNT = 26
+    const ORB_CONN_HUB_INDICES = (() => {
+      const idxs = []
+      for (let k = 0; k < ORB_CONN_HUB_COUNT; k++) {
+        idxs.push(Math.floor(((k + 0.5) * ORB_N) / ORB_CONN_HUB_COUNT))
+      }
+      return idxs
+    })()
     const ORB_SEEDS = (() => {
       const out = []
       const ga = Math.PI * (3 - Math.sqrt(5))
       const rings = 8
       const perRing = 16
+      const hubRankByParticle = new Int16Array(ORB_N).fill(-1)
+      for (let k = 0; k < ORB_CONN_HUB_INDICES.length; k++) {
+        hubRankByParticle[ORB_CONN_HUB_INDICES[k]] = k
+      }
+      const bgCount = ORB_N - ORB_CONN_HUB_COUNT
+      let bgRank = 0
       for (let i = 0; i < ORB_N; i++) {
         const fy = 1 - ((i + 0.5) / ORB_N) * 2
         const fr = Math.sqrt(Math.max(0, 1 - fy * fy))
@@ -2014,6 +2028,33 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         const h1 = ((i * 37 + 13) % 97) / 97
         const h2 = ((i * 53 + 29) % 89) / 89
         const h3 = ((i * 71 + 7) % 83) / 83
+
+        const hubRank = hubRankByParticle[i]
+        const isConnHub = hubRank >= 0
+        let hubFx = 0
+        let hubFy = 0
+        let hubFz = 0
+        let hubPhi = 0
+        let hubTh = 0
+        let bgFx = 0
+        let bgFy = 0
+        let bgFz = 0
+        if (isConnHub) {
+          hubFy = 1 - ((hubRank + 0.5) / ORB_CONN_HUB_COUNT) * 2
+          const hubFr = Math.sqrt(Math.max(0, 1 - hubFy * hubFy))
+          hubTh = ga * hubRank
+          hubFx = Math.cos(hubTh) * hubFr
+          hubFz = Math.sin(hubTh) * hubFr
+          hubPhi = Math.acos(Math.max(-1, Math.min(1, hubFy)))
+        } else {
+          bgFy = 1 - ((bgRank + 0.5) / bgCount) * 2
+          const bgFr = Math.sqrt(Math.max(0, 1 - bgFy * bgFy))
+          const bgTh = ga * bgRank
+          bgFx = Math.cos(bgTh) * bgFr
+          bgFz = Math.sin(bgTh) * bgFr
+          bgRank++
+        }
+
         out.push({
           fx: Math.cos(fth) * fr,
           fy,
@@ -2026,9 +2067,39 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           h1,
           h2,
           h3,
-          nodePhi: Math.acos(1 - (2 * ((i % 26) + 0.5)) / 26),
-          nodeTh: Math.PI * (1 + Math.sqrt(5)) * (i % 26),
+          isConnHub,
+          hubFx,
+          hubFy,
+          hubFz,
+          hubPhi,
+          hubTh,
+          bgFx,
+          bgFy,
+          bgFz,
         })
+      }
+      return out
+    })()
+    const ORB_CONN_EDGES = (() => {
+      const edges = []
+      for (let a = 0; a < ORB_CONN_HUB_INDICES.length; a++) {
+        const ia = ORB_CONN_HUB_INDICES[a]
+        const sa = ORB_SEEDS[ia]
+        for (let b = a + 1; b < ORB_CONN_HUB_INDICES.length; b++) {
+          const ib = ORB_CONN_HUB_INDICES[b]
+          const sb = ORB_SEEDS[ib]
+          const d = Math.hypot(sa.hubFx - sb.hubFx, sa.hubFy - sb.hubFy, sa.hubFz - sb.hubFz)
+          if (d < 0.88) edges.push([ia, ib])
+        }
+      }
+      return edges
+    })()
+    const ORB_CONN_PULSE_EDGES = (() => {
+      const out = []
+      const total = ORB_CONN_EDGES.length
+      const count = Math.min(6, total)
+      for (let k = 0; k < count; k++) {
+        out.push(ORB_CONN_EDGES[Math.floor(((k + 0.5) * total) / count)])
       }
       return out
     })()
@@ -2048,9 +2119,12 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
     function orbParticleTarget(mode, i, t) {
       const s = ORB_SEEDS[i]
       if (mode === 'complete' || mode === 'error') {
-        const ang = (i / ORB_N) * Math.PI * 2 - Math.PI / 2
+        const ringDots = 42
+        const visible = i % 3 === 0 && i < ringDots * 3
+        const ang = visible
+          ? ((i / 3) / ringDots) * Math.PI * 2 - Math.PI / 2
+          : (i / ORB_N) * Math.PI * 2 - Math.PI / 2
         const jitter = mode === 'error' ? (((i * 3) % 5) - 2) * 0.045 : 0
-        const visible = i % 3 === 0
         const rad = 1.02 + jitter
         const [x, y, z] = rot3(Math.cos(ang) * rad, Math.sin(ang) * rad, 0, 0.12, -0.08)
         return { x, y, z, a: visible ? 0.78 : 0, r: visible ? 0.78 : 0.4 }
@@ -2110,14 +2184,16 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         const pulse = 0.5 + 0.5 * Math.sin(t * 3.2 + s.h3 * 6.283)
         return { x, y, z, a: 0.36 + pulse * 0.6, r: 0.62 + pulse * 0.36 }
       }
-      if (i < 26) {
-        const phi = s.nodePhi + Math.sin(t * (0.24 + s.h1 * 0.3) + s.h2 * 6.283) * 0.22
-        const th = s.nodeTh + t * (0.28 + s.h3 * 0.26)
-        const [x, y, z] = rot3(Math.sin(phi) * Math.cos(th), Math.cos(phi), Math.sin(phi) * Math.sin(th), 0.22, t * 0.22)
-        return { x, y, z, a: 0.95, r: 0.88 }
+      if (s.isConnHub) {
+        const phi = Math.max(0.14, Math.min(Math.PI - 0.14, s.hubPhi + Math.sin(t * (0.48 + s.h1 * 0.24) + s.h2 * 6.283) * 0.11))
+        const th = s.hubTh + Math.cos(t * (0.42 + s.h3 * 0.2) + s.h1 * 6.283) * 0.12
+        const rad = 0.96 + 0.04 * Math.sin(t * 1.1 + s.h2 * 6.283)
+        const sp = Math.sin(phi)
+        const [x, y, z] = rot3(sp * Math.cos(th) * rad, Math.cos(phi) * rad, sp * Math.sin(th) * rad, 0.24, t * 0.24)
+        return { x, y, z, a: 0.94, r: 0.86 }
       }
-      const [x, y, z] = rot3(s.fx * 0.96, s.fy * 0.96, s.fz * 0.96, 0.22, t * 0.26)
-      return { x, y, z, a: 0.22, r: 0.52 }
+      const [x, y, z] = rot3(s.bgFx * 0.95, s.bgFy * 0.95, s.bgFz * 0.95, 0.24, t * 0.2)
+      return { x, y, z, a: 0.24, r: 0.52 }
     }
 
     function drawMorphOrb(ctx2d, size, particles, channels, t, isDark, fadeAlpha, mode, projectedBuf) {
@@ -2156,32 +2232,34 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
       const edgeChannel = channels?.edge || 0
       if (edgeChannel > 0.01) {
         ctx2d.lineWidth = Math.max(0.55, unit * 0.6)
-        const nodeCount = Math.min(26, particles.length)
-        const activeEdges = []
-        for (let i = 0; i < nodeCount; i++) {
-          const a0 = particles[i]
-          const pa = projected[i]
-          for (let j = i + 1; j < nodeCount; j++) {
-            const b0 = particles[j]
-            const dist = Math.hypot(a0.x - b0.x, a0.y - b0.y, a0.z - b0.z)
-            if (dist < 0.95) {
-              const pb = projected[j]
-              const fade = (1 - dist / 0.95) * (0.2 + 0.8 * ((pa.d + pb.d) * 0.5)) * edgeChannel
-              ctx2d.strokeStyle = rgba(fade * (isDark ? 0.48 : 0.38))
-              ctx2d.beginPath()
-              ctx2d.moveTo(pa.sx, pa.sy)
-              ctx2d.lineTo(pb.sx, pb.sy)
-              ctx2d.stroke()
-              if (activeEdges.length < 4 && fade > 0.22) activeEdges.push([pa, pb])
-            }
-          }
-        }
-        for (let k = 0; k < activeEdges.length; k++) {
-          const [pa, pb] = activeEdges[k]
-          const u = (t * 0.85 + k * 0.33) % 1
-          ctx2d.fillStyle = rgba(0.92 * edgeChannel)
+        for (let k = 0; k < ORB_CONN_EDGES.length; k++) {
+          const [ia, ib] = ORB_CONN_EDGES[k]
+          const a0 = particles[ia]
+          const b0 = particles[ib]
+          const dist = Math.hypot(a0.x - b0.x, a0.y - b0.y, a0.z - b0.z)
+          const fade = Math.max(0, 1 - dist / 1.25)
+          if (fade <= 0.01) continue
+          const pa = projected[ia]
+          const pb = projected[ib]
+          const depth = 0.22 + 0.78 * ((pa.d + pb.d) * 0.5)
+          ctx2d.strokeStyle = rgba(fade * depth * edgeChannel * (isDark ? 0.5 : 0.4))
           ctx2d.beginPath()
-          ctx2d.arc(pa.sx + (pb.sx - pa.sx) * u, pa.sy + (pb.sy - pa.sy) * u, Math.max(0.75, unit * 0.95), 0, Math.PI * 2)
+          ctx2d.moveTo(pa.sx, pa.sy)
+          ctx2d.lineTo(pb.sx, pb.sy)
+          ctx2d.stroke()
+        }
+        const pulseRadius = Math.max(0.75, unit * 0.95)
+        for (let k = 0; k < ORB_CONN_PULSE_EDGES.length; k++) {
+          const [ia, ib] = ORB_CONN_PULSE_EDGES[k]
+          const pa = projected[ia]
+          const pb = projected[ib]
+          const u = (t * 0.48 + k * 0.167) % 1
+          const env = Math.sin(u * Math.PI)
+          if (env <= 0.02) continue
+          const depth = 0.35 + 0.65 * ((pa.d + pb.d) * 0.5)
+          ctx2d.fillStyle = rgba(0.95 * env * depth * edgeChannel)
+          ctx2d.beginPath()
+          ctx2d.arc(pa.sx + (pb.sx - pa.sx) * u, pa.sy + (pb.sy - pa.sy) * u, pulseRadius, 0, Math.PI * 2)
           ctx2d.fill()
         }
       }
@@ -2242,6 +2320,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         size: 40,
         t: 1.2,
         fade: 0,
+        morphElapsed: 1,
         channels: { edge: 0, check: 0, err: 0 },
         particles: Array.from({ length: ORB_N }, (_, i) => orbParticleTarget('solving', i, 1.2)),
         projected: Array.from({ length: ORB_N }, () => ({ sx: 0, sy: 0, z: 0, s: 1, d: 0.5, a: 0, r: 0.5 })),
@@ -2315,7 +2394,10 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         }
 
         if (isAnimated) st.t += dt
-        const k = 1 - Math.exp(-dt * 6.2)
+        st.morphElapsed = Math.min(1, st.morphElapsed + dt / 1.2)
+        const morphEase = st.morphElapsed * st.morphElapsed * (3 - 2 * st.morphElapsed)
+        const k = 1 - Math.exp(-dt * (2.0 + 3.2 * morphEase))
+        const chK = 1 - Math.exp(-dt * (1.8 + 2.6 * morphEase))
         let maxDelta = Math.abs(fadeTarget - st.fade)
         for (let i = 0; i < ORB_N; i++) {
           const p = st.particles[i]
@@ -2339,12 +2421,12 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         }
         for (const key of ['edge', 'check', 'err']) {
           const diff = chTargets[key] - st.channels[key]
-          st.channels[key] += diff * k
+          st.channels[key] += diff * chK
           if (Math.abs(diff) > maxDelta) maxDelta = Math.abs(diff)
         }
         drawNow()
 
-        if (!isAnimated && maxDelta < 0.004) {
+        if (!isAnimated && st.morphElapsed >= 1 && maxDelta < 0.004) {
           snapToTarget()
           st.lastTs = 0
           return
@@ -2418,7 +2500,9 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
             wrap.style.width = `${nextSize}px`
             wrap.style.height = `${nextSize}px`
           }
-          const changed = st.active !== nextActive || st.mode !== nextMode || st.size !== nextSize
+          const modeChanged = st.mode !== nextMode
+          const changed = st.active !== nextActive || modeChanged || st.size !== nextSize
+          if (modeChanged) st.morphElapsed = 0
           st.active = nextActive
           st.mode = nextMode
           st.size = nextSize
@@ -3672,7 +3756,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
 
     return {
       inject: ['slots'],
-      _internals: { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget },
+      _internals: { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget, ORB_SEEDS, ORB_CONN_EDGES, ORB_CONN_PULSE_EDGES },
       apply(ctx) {
         const store = createStore(ctx)
         const disposeStyle = mountStyle(STYLE_ID, buildStylesheet())
