@@ -5,7 +5,7 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -136,16 +136,23 @@ export function apply(ctx, config = {}) {
   const settingsPath = resolveSettingsPath(ctx, config)
   let state = loadInitialSettings(settingsPath, config)
   let writeChain = Promise.resolve()
+  let writeSeq = 0
 
   const persist = (next) => {
-    state = next
-    writeChain = writeChain.then(async () => {
+    const task = writeChain.then(async () => {
       await mkdir(dirname(settingsPath), { recursive: true })
-      const tempPath = `${settingsPath}.${process.pid}.${Date.now()}.tmp`
-      await writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
-      await rename(tempPath, settingsPath)
+      const tempPath = `${settingsPath}.${process.pid}.${Date.now()}.${++writeSeq}.tmp`
+      try {
+        await writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+        await rename(tempPath, settingsPath)
+        state = next
+      } catch (error) {
+        await unlink(tempPath).catch(() => {})
+        throw error
+      }
     })
-    return writeChain
+    writeChain = task.catch(() => {})
+    return task
   }
 
   ctx.effect(() => {

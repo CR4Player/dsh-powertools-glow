@@ -296,7 +296,7 @@ window.__ModuleLoader__.load({
         vec2 ih = max(hs - r, vec2(0.0));
         float q = PI * r * 0.5;
         float L = 4.0 * ih.x + 4.0 * ih.y + 4.0 * q;
-        float delta = u_arc * L / 48.0;
+        float delta = u_arc * L / 24.0;
         float sigmaN = max(sigmaBase, 0.5);
         float sigmaT = max(sigmaN, 0.72 * delta);
         if (absSd > 3.0 * sigmaN) return vec4(0.0);
@@ -306,8 +306,8 @@ window.__ModuleLoader__.load({
         float start = 1.0 - u_arc;
         vec4 acc = vec4(0.0);
         float dn2 = absSd * absSd;
-        for (int k = 0; k < 48; k++) {
-          float t = (float(k) + 0.5) / 48.0;
+        for (int k = 0; k < 24; k++) {
+          float t = (float(k) + 0.5) / 24.0;
           float sp = fract(start + t * u_arc + u_phase);
           vec2 pt = boundaryPoint(sp * L, hs, r);
           vec2 dv = p - pt;
@@ -1418,6 +1418,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         lastTs: 0,
         raf: 0,
         timer: 0,
+        idleReleaseTimer: 0,
         glState: null,
         glFailed: false,
         inViewport: true,
@@ -1466,6 +1467,27 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         } catch {
           // Ignore WebGL cleanup errors.
         }
+      }
+
+      const clearIdleRelease = () => {
+        if (st.idleReleaseTimer) {
+          clearTimeout(st.idleReleaseTimer)
+          st.idleReleaseTimer = 0
+        }
+      }
+
+      const scheduleIdleRelease = () => {
+        if (st.idleReleaseTimer || st.disposed || !st.glState) return
+        st.idleReleaseTimer = setTimeout(() => {
+          st.idleReleaseTimer = 0
+          if (st.disposed || st.active || st.fade > 0.001) return
+          releaseGl()
+          if (canvas) {
+            canvas.removeEventListener('webglcontextlost', onContextLost, false)
+            if (canvas.isConnected) canvas.remove()
+            canvas = null
+          }
+        }, 10000)
       }
 
       const clearScheduled = () => {
@@ -1566,9 +1588,11 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           clearCanvas()
           st.lastTs = 0
           if (targetEl.hasAttribute?.(COMPOSER_ACTIVE_ATTR)) targetEl.removeAttribute(COMPOSER_ACTIVE_ATTR)
+          scheduleIdleRelease()
           return
         }
 
+        clearIdleRelease()
         if (!ensureCanvas()) return
         if (targetEl.getAttribute?.(COMPOSER_ACTIVE_ATTR) !== 'true') {
           targetEl.setAttribute(COMPOSER_ACTIVE_ATTR, 'true')
@@ -1706,6 +1730,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           return
         }
         if (st.active || st.fade > 0.001) {
+          clearIdleRelease()
           scheduleNext()
         }
       }
@@ -1766,11 +1791,13 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           }
 
           if (st.active || st.fade > 0.001) {
+            clearIdleRelease()
             wake()
           }
         },
         dispose() {
           st.disposed = true
+          clearIdleRelease()
           clearScheduled()
           ro?.disconnect()
           io?.disconnect()
@@ -1798,6 +1825,135 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
       return 'working'
     }
 
+    function createEventSignalState() {
+      return {
+        activeCalls: new Map(),
+        streamToolNames: new Map(),
+        streamingKind: '',
+        streamingToolName: '',
+        retrying: false,
+        hasTurnEnd: false,
+        turnFailed: false,
+      }
+    }
+
+    function applyEventEntries(state, entries, startIdx) {
+      const resetStream = () => {
+        state.streamToolNames.clear()
+        state.streamingKind = ''
+        state.streamingToolName = ''
+      }
+
+      for (let i = startIdx; i < entries.length; i++) {
+        const entry = entries[i]
+        const ev = entry?.event
+        if (!ev) continue
+
+        if (ev.type === 'turn/start') {
+          state.activeCalls.clear()
+          resetStream()
+          state.retrying = false
+          state.hasTurnEnd = false
+          state.turnFailed = false
+          continue
+        }
+        if (ev.type === 'turn/end') {
+          state.activeCalls.clear()
+          resetStream()
+          state.retrying = false
+          state.hasTurnEnd = true
+          state.turnFailed = ev.data?.reason?.kind === 'error'
+          continue
+        }
+        if (ev.type === 'step/start' || ev.type === 'assistant/attempt' || ev.type === 'assistant/message') {
+          resetStream()
+          if (ev.type === 'assistant/message') state.retrying = false
+          continue
+        }
+        if (ev.type === 'llm/retry' || ev.type === 'llm/retry-started') {
+          state.retrying = true
+          continue
+        }
+        if (ev.type === 'llm/retry-succeeded' || ev.type === 'llm/retry-failed') {
+          state.retrying = false
+          continue
+        }
+        if (ev.type === 'tool/call') {
+          resetStream()
+          state.retrying = false
+          const callId = ev.data?.callId !== undefined ? String(ev.data.callId) : `__anon_${i}`
+          state.activeCalls.set(callId, { callId, name: ev.data?.name || ev.data?.toolName || '' })
+          continue
+        }
+        if (ev.type === 'tool/result') {
+          const callId = String(ev.data?.message?.source?.callId ?? ev.data?.callId ?? '')
+          if (callId) state.activeCalls.delete(callId)
+          continue
+        }
+        if (ev.type === 'tool/ptc-dispatch-start') {
+          resetStream()
+          state.retrying = false
+          const subId = ev.data?.subCallId !== undefined ? String(ev.data.subCallId) : ''
+          if (subId) state.activeCalls.set(`ptc:${subId}`, { callId: `ptc:${subId}`, name: ev.data?.name || '' })
+          continue
+        }
+        if (ev.type === 'tool/ptc-dispatch') {
+          const subId = ev.data?.subCallId !== undefined ? String(ev.data.subCallId) : ''
+          if (subId) state.activeCalls.delete(`ptc:${subId}`)
+          continue
+        }
+        if (ev.type === 'assistant/live-chunk') {
+          state.retrying = false
+          const chunk = ev.data?.chunk
+          if (!chunk) continue
+          if (chunk.type === 'block-start') {
+            if (chunk.blockType === 'reasoning' || chunk.blockType === 'text' || chunk.blockType === 'tool-call') {
+              state.streamingKind = chunk.blockType
+              state.streamingToolName = ''
+            }
+          } else if (chunk.type === 'reasoning-delta') {
+            state.streamingKind = 'reasoning'
+            state.streamingToolName = ''
+          } else if (chunk.type === 'text-delta') {
+            if (String(chunk.text ?? '') !== '') {
+              state.streamingKind = 'text'
+              state.streamingToolName = ''
+            }
+          } else if (chunk.type === 'tool-call-delta') {
+            const idxKey = chunk.index !== undefined ? `idx:${chunk.index}` : ''
+            const idKey = chunk.id !== undefined ? `id:${chunk.id}` : ''
+            let name = chunk.name || ''
+            if (name) {
+              if (idxKey) state.streamToolNames.set(idxKey, name)
+              if (idKey) state.streamToolNames.set(idKey, name)
+            } else {
+              name = (idxKey && state.streamToolNames.get(idxKey)) || (idKey && state.streamToolNames.get(idKey)) || ''
+            }
+            state.streamingKind = 'tool-call'
+            if (name) state.streamingToolName = name
+          } else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
+            const name = chunk.block.name || ''
+            if (name && chunk.index !== undefined) state.streamToolNames.set(`idx:${chunk.index}`, name)
+            state.streamingKind = 'tool-call'
+            if (name) state.streamingToolName = name
+          }
+        }
+      }
+    }
+
+    function finalizeEventSignals(state) {
+      const awaitingModel = !state.hasTurnEnd && state.activeCalls.size === 0 && state.streamingKind === ''
+      return {
+        runningCalls: [...state.activeCalls.values()],
+        streamingKind: state.streamingKind,
+        streamingToolName: state.streamingToolName,
+        retrying: state.retrying,
+        awaitingModel,
+        hasTurnEnd: state.hasTurnEnd,
+        turnFailed: state.turnFailed,
+      }
+    }
+
     function extractEventSignals(entries) {
       if (!Array.isArray(entries) || entries.length === 0) {
         return { runningCalls: [], streamingKind: '', streamingToolName: '', retrying: false, awaitingModel: true, hasTurnEnd: false, turnFailed: false }
@@ -1810,127 +1966,9 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           break
         }
       }
-
-      const activeCalls = new Map()
-      const streamToolNames = new Map()
-      let streamingKind = ''
-      let streamingToolName = ''
-      let retrying = false
-      let hasTurnEnd = false
-      let turnFailed = false
-
-      const resetStream = () => {
-        streamToolNames.clear()
-        streamingKind = ''
-        streamingToolName = ''
-      }
-
-      for (let i = startIdx; i < entries.length; i++) {
-        const entry = entries[i]
-        const ev = entry?.event
-        if (!ev) continue
-
-        if (ev.type === 'turn/start') {
-          activeCalls.clear()
-          resetStream()
-          retrying = false
-          hasTurnEnd = false
-          turnFailed = false
-          continue
-        }
-        if (ev.type === 'turn/end') {
-          activeCalls.clear()
-          resetStream()
-          retrying = false
-          hasTurnEnd = true
-          turnFailed = ev.data?.reason?.kind === 'error'
-          continue
-        }
-        if (ev.type === 'step/start' || ev.type === 'assistant/attempt' || ev.type === 'assistant/message') {
-          resetStream()
-          if (ev.type === 'assistant/message') retrying = false
-          continue
-        }
-        if (ev.type === 'llm/retry' || ev.type === 'llm/retry-started') {
-          retrying = true
-          continue
-        }
-        if (ev.type === 'llm/retry-succeeded' || ev.type === 'llm/retry-failed') {
-          retrying = false
-          continue
-        }
-        if (ev.type === 'tool/call') {
-          resetStream()
-          retrying = false
-          const callId = ev.data?.callId !== undefined ? String(ev.data.callId) : `__anon_${i}`
-          activeCalls.set(callId, { callId, name: ev.data?.name || ev.data?.toolName || '' })
-          continue
-        }
-        if (ev.type === 'tool/result') {
-          const callId = String(ev.data?.message?.source?.callId ?? ev.data?.callId ?? '')
-          if (callId) activeCalls.delete(callId)
-          continue
-        }
-        if (ev.type === 'tool/ptc-dispatch-start') {
-          resetStream()
-          retrying = false
-          const subId = ev.data?.subCallId !== undefined ? String(ev.data.subCallId) : ''
-          if (subId) activeCalls.set(`ptc:${subId}`, { callId: `ptc:${subId}`, name: ev.data?.name || '' })
-          continue
-        }
-        if (ev.type === 'tool/ptc-dispatch') {
-          const subId = ev.data?.subCallId !== undefined ? String(ev.data.subCallId) : ''
-          if (subId) activeCalls.delete(`ptc:${subId}`)
-          continue
-        }
-        if (ev.type === 'assistant/live-chunk') {
-          retrying = false
-          const chunk = ev.data?.chunk
-          if (!chunk) continue
-          if (chunk.type === 'block-start') {
-            if (chunk.blockType === 'reasoning' || chunk.blockType === 'text' || chunk.blockType === 'tool-call') {
-              streamingKind = chunk.blockType
-              streamingToolName = ''
-            }
-          } else if (chunk.type === 'reasoning-delta') {
-            streamingKind = 'reasoning'
-            streamingToolName = ''
-          } else if (chunk.type === 'text-delta') {
-            if (String(chunk.text ?? '') !== '') {
-              streamingKind = 'text'
-              streamingToolName = ''
-            }
-          } else if (chunk.type === 'tool-call-delta') {
-            const idxKey = chunk.index !== undefined ? `idx:${chunk.index}` : ''
-            const idKey = chunk.id !== undefined ? `id:${chunk.id}` : ''
-            let name = chunk.name || ''
-            if (name) {
-              if (idxKey) streamToolNames.set(idxKey, name)
-              if (idKey) streamToolNames.set(idKey, name)
-            } else {
-              name = (idxKey && streamToolNames.get(idxKey)) || (idKey && streamToolNames.get(idKey)) || ''
-            }
-            streamingKind = 'tool-call'
-            if (name) streamingToolName = name
-          } else if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
-            const name = chunk.block.name || ''
-            if (name && chunk.index !== undefined) streamToolNames.set(`idx:${chunk.index}`, name)
-            streamingKind = 'tool-call'
-            if (name) streamingToolName = name
-          }
-        }
-      }
-
-      const awaitingModel = !hasTurnEnd && activeCalls.size === 0 && streamingKind === ''
-      return {
-        runningCalls: [...activeCalls.values()],
-        streamingKind,
-        streamingToolName,
-        retrying,
-        awaitingModel,
-        hasTurnEnd,
-        turnFailed,
-      }
+      const state = createEventSignalState()
+      applyEventEntries(state, entries, startIdx)
+      return finalizeEventSignals(state)
     }
 
     function resolveDshOrbMode({
@@ -2335,6 +2373,27 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         ? window.matchMedia('(prefers-reduced-motion: reduce)')
         : null
 
+      const clearIdleRelease = () => {
+        if (st.idleReleaseTimer) {
+          clearTimeout(st.idleReleaseTimer)
+          st.idleReleaseTimer = 0
+        }
+      }
+
+      const scheduleIdleRelease = () => {
+        if (st.idleReleaseTimer || st.disposed || !st.glState) return
+        st.idleReleaseTimer = setTimeout(() => {
+          st.idleReleaseTimer = 0
+          if (st.disposed || st.active || st.fade > 0.001) return
+          releaseGl()
+          if (canvas) {
+            canvas.removeEventListener('webglcontextlost', onContextLost, false)
+            if (canvas.isConnected) canvas.remove()
+            canvas = null
+          }
+        }, 10000)
+      }
+
       const clearScheduled = () => {
         if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0 }
         if (st.timer) { clearTimeout(st.timer); st.timer = 0 }
@@ -2591,52 +2650,96 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         emit()
       }
 
+      let saveSeq = 0
+      let persistChain = Promise.resolve()
+      let debounceTimer = null
+      let pendingSave = null
+
       const syncFromHost = async () => {
+        const startSeq = saveSeq
         try {
           const res = await fetch(SETTINGS_ROUTE, { method: 'GET' })
           if (!res.ok || disposed) return
           const data = await res.json()
-          if (disposed) return
+          if (disposed || saveSeq !== startSeq) return
           setSettings(sanitizeSettings(data, state.settings))
         } catch {
           // Keep cached settings if host is unreachable.
         }
       }
 
-      let saveSeq = 0
-      const update = async (patch) => {
+      const enqueueSave = ({ seq, next }) => {
+        const task = persistChain.then(async () => {
+          if (disposed) return
+          try {
+            const res = await fetch(SETTINGS_ROUTE, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(next),
+            })
+            if (!res.ok) {
+              const detail = await res.text().catch(() => '')
+              throw new Error(`HTTP ${res.status}${detail ? ` ${detail}` : ''}`)
+            }
+            const saved = sanitizeSettings(await res.json(), next)
+            if (disposed || seq !== saveSeq) return
+            state = { settings: saved, saving: false, error: null }
+            writeCachedSettings(saved)
+            emit()
+          } catch (error) {
+            if (disposed || seq !== saveSeq) return
+            const msg = error instanceof Error ? error.message : String(error)
+            state = { settings: state.settings, saving: false, error: `${dict().saveFailed}: ${msg}` }
+            emit()
+            if (typeof ctx.get === 'function') {
+              try { ctx.get('contextMenus')?.notify?.(state.error, false) } catch {}
+            }
+          }
+        })
+        persistChain = task.catch(() => {})
+        return task
+      }
+
+      const flushPending = () => {
+        if (debounceTimer !== null) {
+          clearTimeout(debounceTimer)
+          debounceTimer = null
+        }
+        if (pendingSave !== null) {
+          const item = pendingSave
+          pendingSave = null
+          return enqueueSave(item)
+        }
+        return persistChain
+      }
+
+      const update = (patch, { debounceMs = 0 } = {}) => {
         const prev = state.settings
         const next = sanitizeSettings({ ...prev, ...patch }, prev)
-        if (settingsEqual(next, prev)) return
+        if (settingsEqual(next, prev)) return Promise.resolve()
         const seq = ++saveSeq
         state = { settings: next, saving: true, error: null }
         writeCachedSettings(next)
         emit()
 
-        try {
-          const res = await fetch(SETTINGS_ROUTE, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(next),
-          })
-          if (!res.ok) {
-            const detail = await res.text().catch(() => '')
-            throw new Error(`HTTP ${res.status}${detail ? ` ${detail}` : ''}`)
-          }
-          const saved = sanitizeSettings(await res.json(), next)
-          if (disposed || seq !== saveSeq) return
-          state = { settings: saved, saving: false, error: null }
-          writeCachedSettings(saved)
-          emit()
-        } catch (error) {
-          if (disposed || seq !== saveSeq) return
-          const msg = error instanceof Error ? error.message : String(error)
-          state = { settings: state.settings, saving: false, error: `${dict().saveFailed}: ${msg}` }
-          emit()
-          if (typeof ctx.get === 'function') {
-            try { ctx.get('contextMenus')?.notify?.(state.error, false) } catch {}
-          }
+        if (debounceMs > 0) {
+          pendingSave = { seq, next }
+          if (debounceTimer !== null) clearTimeout(debounceTimer)
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null
+            const item = pendingSave
+            pendingSave = null
+            if (item) void enqueueSave(item)
+          }, debounceMs)
+          return Promise.resolve()
         }
+
+        if (debounceTimer !== null) {
+          clearTimeout(debounceTimer)
+          debounceTimer = null
+        }
+        pendingSave = null
+        return enqueueSave({ seq, next })
       }
 
       return {
@@ -2647,8 +2750,10 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         },
         syncFromHost,
         update,
+        flush: flushPending,
         reset: () => update({ ...DEFAULT_SETTINGS }),
         dispose: () => {
+          void flushPending()
           disposed = true
           listeners.clear()
         },
@@ -2727,14 +2832,31 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         if (!Array.isArray(entries) || entries.length === 0) {
           return { runningCalls: [], streamingKind: '', streamingToolName: '', retrying: false, awaitingModel: true, hasTurnEnd: false, turnFailed: false }
         }
+        const first = entries[0]
         const last = entries[entries.length - 1]
-        const cached = eventSignalsCache.get(binding)
-        if (cached && cached.entries === entries && cached.len === entries.length && cached.last === last) {
+        const cached = binding && typeof binding === 'object' ? eventSignalsCache.get(binding) : undefined
+        if (cached && cached.len === entries.length && cached.first === first && cached.last === last) {
           return cached.signals
         }
-        const signals = extractEventSignals(entries)
+        let state
+        if (cached && entries.length > cached.len && entries[0] === cached.first && entries[cached.len - 1] === cached.last) {
+          state = cached.state
+          applyEventEntries(state, entries, cached.len)
+        } else {
+          const floor = Math.max(0, entries.length - 1200)
+          let startIdx = floor
+          for (let i = entries.length - 1; i >= floor; i--) {
+            if (entries[i]?.event?.type === 'turn/start') {
+              startIdx = i
+              break
+            }
+          }
+          state = createEventSignalState()
+          applyEventEntries(state, entries, startIdx)
+        }
+        const signals = finalizeEventSignals(state)
         if (binding && typeof binding === 'object') {
-          eventSignalsCache.set(binding, { entries, len: entries.length, last, signals })
+          eventSignalsCache.set(binding, { len: entries.length, first, last, state, signals })
         }
         return signals
       }
@@ -2857,11 +2979,29 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         onChange('status')
       }) : null
 
+      const pruneWatchers = (keepIds) => {
+        const keep = keepIds instanceof Set ? keepIds : new Set()
+        for (const [id, watcher] of [...bindingWatchers.entries()]) {
+          if (keep.has(id)) continue
+          if (getSessionBeamState(id) !== null) continue
+          watcher.dispose()
+          bindingWatchers.delete(id)
+        }
+        const list = readSessionList()
+        const byId = list?.byId && typeof list.byId === 'object' ? list.byId : null
+        for (const id of [...completedSessions]) {
+          if (keep.has(id)) continue
+          if (byId && Object.hasOwn(byId, id)) continue
+          completedSessions.delete(id)
+        }
+      }
+
       return {
         getSessionBeamState,
         getSessionOrbMode,
         getMainSessionId,
         hasAnyActiveSession,
+        pruneWatchers,
         dispose() {
           disposeReset?.()
           wasRunning.clear()
@@ -3057,6 +3197,8 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         // 1. Sync composer cards + pending takeover cards (border beam + optional composer-background orb)
         const surfaceCards = queryComposerSurfaceCards()
         const cards = new Set(surfaceCards.keys())
+        const keepSessionIds = new Set()
+        if (mainId) keepSessionIds.add(mainId)
         for (const [el, ctrl] of composerHosts.entries()) {
           if (!cards.has(el) || !el.isConnected) {
             ctrl.dispose()
@@ -3075,6 +3217,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
             composerHosts.set(card, ctrl)
           }
           const sessionId = card.closest?.('[data-conversation-session]')?.dataset?.conversationSession || mainId
+          if (sessionId) keepSessionIds.add(sessionId)
           const sessionState = sessionObs.getSessionBeamState(sessionId) || (isTakeover ? 'waiting' : null)
           const active = Boolean(
             settings.enabled &&
@@ -3232,6 +3375,13 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           }
         }
 
+        sessionObs.pruneWatchers(keepSessionIds)
+        for (const key of [...orbSmoothers.keys()]) {
+          if (key === '__main__' || keepSessionIds.has(key)) continue
+          if (sessionObs.getSessionBeamState(key) !== null) continue
+          orbSmoothers.delete(key)
+        }
+
         if (dwellTimer) { clearTimeout(dwellTimer); dwellTimer = 0 }
         if (nextDwellDelay > 0 && !disposed) {
           dwellTimer = setTimeout(() => {
@@ -3274,11 +3424,6 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         )
       }
 
-      const hasRunningRowNode = (node) => {
-        if (!(node instanceof Element)) return false
-        return node.hasAttribute?.('data-chat-running') || Boolean(node.querySelector?.('[data-chat-running]'))
-      }
-
       const isTakeoverOrComposerNode = (node) => {
         if (!(node instanceof Element)) return false
         return (
@@ -3290,6 +3435,16 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         )
       }
 
+      const isDirectSurfaceNode = (node) => {
+        if (!(node instanceof Element)) return false
+        return (
+          node.hasAttribute?.('data-chat-running') ||
+          node.hasAttribute?.('data-approval-key') ||
+          node.hasAttribute?.('data-question-key') ||
+          node.hasAttribute?.('data-composer-card')
+        )
+      }
+
       const mo = typeof MutationObserver === 'function' && document.body
         ? new MutationObserver((records) => {
           let needsImmediate = false
@@ -3298,18 +3453,20 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
             if (isOwnMutationNode(rec.target)) continue
             const targetEl = rec.target instanceof Element ? rec.target : null
             const inSeat = Boolean(targetEl?.closest?.('[data-composer-seat]'))
+            const inScroll = !inSeat && Boolean(targetEl?.closest?.('[data-conversation-scroll]'))
             if (rec.type === 'childList') {
               const changed = [...rec.addedNodes, ...rec.removedNodes]
               if (changed.length > 0 && changed.every(isOwnMutationNode)) continue
-              const touchesSurface = inSeat || changed.some(isTakeoverOrComposerNode)
-              if (targetEl?.closest?.('[data-conversation-scroll]') && !inSeat && !changed.some(hasRunningRowNode) && !touchesSurface) {
+              if (inScroll) {
+                // Skip subtree querySelector scans during high-frequency streaming inside the chat scroll view.
+                if (changed.some(isDirectSurfaceNode)) needsImmediate = true
                 continue
               }
-              if (touchesSurface) needsImmediate = true
+              if (inSeat || changed.some(isTakeoverOrComposerNode)) needsImmediate = true
               else needsThrottled = true
             } else {
               const surfaceAttr = rec.attributeName === 'data-approval-key' || rec.attributeName === 'data-question-key' || rec.attributeName === 'data-composer-card'
-              if (targetEl?.closest?.('[data-conversation-scroll]') && !inSeat && rec.attributeName !== 'data-chat-running' && !surfaceAttr) {
+              if (inScroll && rec.attributeName !== 'data-chat-running' && !surfaceAttr) {
                 continue
               }
               if (surfaceAttr) needsImmediate = true
@@ -3338,7 +3495,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
           disposed = true
           if (syncRaf) { cancelAnimationFrame(syncRaf); syncRaf = 0 }
           if (throttleTimer) { clearTimeout(throttleTimer); throttleTimer = 0 }
-          if (dwellTimer) { clearTimeout(dwellTimer); dwellTimer = 0 }
+            if (dwellTimer) { clearTimeout(dwellTimer); dwellTimer = 0 }
           mo?.disconnect()
           unsubStore()
           sessionObs.dispose()
@@ -3601,7 +3758,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
                     max: 2,
                     step: 0.05,
                     value: s.composerSpeed,
-                    onChange: (e) => void store.update({ composerSpeed: Number(e.target.value) }),
+                    onChange: (e) => void store.update({ composerSpeed: Number(e.target.value) }, { debounceMs: 250 }),
                   }),
                 ]),
               ]),
@@ -3619,7 +3776,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
                     max: 2,
                     step: 0.05,
                     value: s.composerThickness,
-                    onChange: (e) => void store.update({ composerThickness: Number(e.target.value) }),
+                    onChange: (e) => void store.update({ composerThickness: Number(e.target.value) }, { debounceMs: 250 }),
                   }),
                 ]),
               ]),
@@ -3678,7 +3835,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
                     max: 2,
                     step: 0.05,
                     value: s.sidebarSpeed,
-                    onChange: (e) => void store.update({ sidebarSpeed: Number(e.target.value) }),
+                    onChange: (e) => void store.update({ sidebarSpeed: Number(e.target.value) }, { debounceMs: 250 }),
                   }),
                 ]),
               ]),
@@ -3723,7 +3880,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
                     max: 1,
                     step: 0.02,
                     value: s.orbOpacity,
-                    onChange: (e) => void store.update({ orbOpacity: Number(e.target.value) }),
+                    onChange: (e) => void store.update({ orbOpacity: Number(e.target.value) }, { debounceMs: 250 }),
                   }),
                 ]),
               ]),
@@ -3742,7 +3899,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
                     max: 110,
                     step: 2,
                     value: s.orbSize,
-                    onChange: (e) => void store.update({ orbSize: Number(e.target.value) }),
+                    onChange: (e) => void store.update({ orbSize: Number(e.target.value) }, { debounceMs: 250 }),
                   }),
                 ]),
               ]),
@@ -3756,7 +3913,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
 
     return {
       inject: ['slots'],
-      _internals: { extractEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget, ORB_SEEDS, ORB_CONN_EDGES, ORB_CONN_PULSE_EDGES },
+      _internals: { extractEventSignals, createEventSignalState, applyEventEntries, finalizeEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget, ORB_SEEDS, ORB_CONN_EDGES, ORB_CONN_PULSE_EDGES },
       apply(ctx) {
         const store = createStore(ctx)
         const disposeStyle = mountStyle(STYLE_ID, buildStylesheet())

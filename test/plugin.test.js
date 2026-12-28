@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply as applyHost, DEFAULT_SETTINGS, sanitizeSettings } from '../index.js'
@@ -692,6 +692,153 @@ test('client loads into __ModuleLoader__, registers settings.section, syncs side
     const minGap = Math.min(...ringGaps)
     const maxGap = Math.max(...ringGaps)
     assert.ok(maxGap / minGap < 1.05, `complete ring spacing uneven: min=${minGap}, max=${maxGap}`)
+  } finally {
+    globalThis.window = savedGlobals.window
+    globalThis.document = savedGlobals.document
+    globalThis.requestAnimationFrame = savedGlobals.requestAnimationFrame
+    globalThis.cancelAnimationFrame = savedGlobals.cancelAnimationFrame
+    globalThis.fetch = savedGlobals.fetch
+  }
+})
+
+test('host writeChain recovers after a failed write and keeps memory state consistent', async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-powertools-glow-chain-'))
+  const blockingPath = join(tempDir, 'settings.json')
+  mkdirSync(blockingPath)
+
+  try {
+    const host = createMockHostContext()
+    applyHost(host.ctx, { settingsPath: blockingPath })
+    const route = host.routes.get('/api/powertools-glow.settings')
+
+    const failRes = await route.fetch(new Request('http://localhost/api/powertools-glow.settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ orbSize: 96 }),
+    }))
+    assert.equal(failRes.status, 500)
+    const afterFail = await (await route.fetch(new Request('http://localhost/api/powertools-glow.settings'))).json()
+    assert.equal(afterFail.orbSize, DEFAULT_SETTINGS.orbSize)
+
+    rmSync(blockingPath, { recursive: true, force: true })
+    const okRes = await route.fetch(new Request('http://localhost/api/powertools-glow.settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ orbSize: 92 }),
+    }))
+    assert.equal(okRes.status, 200)
+    assert.equal((await okRes.json()).orbSize, 92)
+    host.dispose()
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('incremental extractEventSignals matches full scan and switching mainId disposes stale bindingWatchers', async () => {
+  const fsMod = await import('node:fs')
+  const { pathToFileURL } = await import('node:url')
+  const clientUrl = pathToFileURL(join(import.meta.dirname, '..', 'client.js'))
+  const src = fsMod.readFileSync(clientUrl, 'utf8')
+
+  let loaded = null
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+    fetch: globalThis.fetch,
+  }
+  try {
+    const fakeWindow = {
+      __ModuleLoader__: { load(entry) { loaded = entry } },
+      localStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+      removeEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+      devicePixelRatio: 1,
+    }
+    const fakeDocEl = { lang: 'zh', style: { getPropertyValue: () => '', setProperty() {}, removeProperty() {} }, getAttribute: () => null, setAttribute() {}, removeAttribute() {} }
+    globalThis.window = fakeWindow
+    globalThis.document = {
+      documentElement: fakeDocEl,
+      body: { hasAttribute: () => false },
+      head: { appendChild() {} },
+      hidden: false,
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => ({ style: { setProperty() {}, removeProperty() {} }, setAttribute() {}, removeAttribute() {}, remove() {}, appendChild() {}, getContext: () => null, isConnected: false }),
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    globalThis.requestAnimationFrame = (cb) => setTimeout(() => cb(Date.now()), 0)
+    globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
+    globalThis.fetch = async () => ({ ok: true, json: async () => DEFAULT_SETTINGS })
+
+    new Function(src)()
+    const mod = loaded.factory((id) => {
+      if (id === 'react') return { createElement: () => null, useRef: () => ({ current: null }), useEffect() {}, useState: (v) => [v, () => {}], useSyncExternalStore: () => ({ settings: DEFAULT_SETTINGS }) }
+      throw new Error(`unexpected require: ${id}`)
+    })
+
+    const { extractEventSignals, createEventSignalState, applyEventEntries, finalizeEventSignals } = mod._internals
+    const events = [
+      { event: { type: 'turn/start' } },
+      { event: { type: 'assistant/live-chunk', data: { chunk: { type: 'reasoning-delta', text: 'think' } } } },
+      { event: { type: 'tool/call', data: { callId: 'c1', name: 'read_file' } } },
+      { event: { type: 'tool/result', data: { message: { source: { callId: 'c1' } } } } },
+      { event: { type: 'assistant/live-chunk', data: { chunk: { type: 'text-delta', text: 'hello' } } } },
+    ]
+    const incState = createEventSignalState()
+    applyEventEntries(incState, events.slice(0, 2), 0)
+    assert.deepEqual(finalizeEventSignals(incState), extractEventSignals(events.slice(0, 2)))
+    applyEventEntries(incState, events, 2)
+    assert.deepEqual(finalizeEventSignals(incState), extractEventSignals(events))
+
+    // Verify bindingWatchers disposal on mainId switch
+    let disposedA = 0
+    let disposedB = 0
+    let activeMain = 'sA'
+    const listSubs = new Set()
+    const cleanups = []
+    const mockCtx = {
+      slots: { inject: () => () => {}, register: () => () => {} },
+      effect(fn) { const d = fn(); if (typeof d === 'function') cleanups.push(d); return d },
+      on: () => () => {},
+      get(service) {
+        if (service === 'uiSession.sessionStatus') {
+          return { getSnapshot: () => new Map(), subscribe: () => () => {} }
+        }
+        if (service === 'sessions') {
+          return {
+            list: {
+              getSnapshot: () => ({
+                byId: {
+                  sA: { id: 'sA', running: false, retainedBy: { mainView: activeMain === 'sA' ? 1 : 0 } },
+                  sB: { id: 'sB', running: false, retainedBy: { mainView: activeMain === 'sB' ? 1 : 0 } },
+                },
+              }),
+              subscribe: (fn) => { listSubs.add(fn); return () => listSubs.delete(fn) },
+            },
+            binding: (id) => ({
+              session: { getSnapshot: () => ({}), subscribe: () => () => { if (id === 'sA') disposedA++; if (id === 'sB') disposedB++ } },
+              eventSource: { getSnapshot: () => ({ entries: [] }), subscribe: () => () => { if (id === 'sA') disposedA++; if (id === 'sB') disposedB++ } },
+            }),
+          }
+        }
+        return undefined
+      },
+    }
+    mod.apply(mockCtx)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(disposedA, 0)
+    activeMain = 'sB'
+    for (const fn of listSubs) fn()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.ok(disposedA >= 2, `expected sA watcher subscriptions to be disposed, got ${disposedA}`)
+    assert.equal(disposedB, 0)
+    while (cleanups.length) cleanups.pop()()
+    assert.ok(disposedB >= 2)
   } finally {
     globalThis.window = savedGlobals.window
     globalThis.document = savedGlobals.document
