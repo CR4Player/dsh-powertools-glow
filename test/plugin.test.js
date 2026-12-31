@@ -143,7 +143,7 @@ test('host settings GET/POST persists atomically and validates payloads', async 
   }
 })
 
-test('host resolves dshHomePath as a DSH 0.3.0 function when profileContext is absent', async () => {
+test('host resolves dshHomePath as a function when profileContext is absent', async () => {
   const tempDir = mkdtempSync(join(tmpdir(), 'dsh-powertools-glow-home-'))
   try {
     const host = createMockHostContext({
@@ -845,5 +845,223 @@ test('incremental extractEventSignals matches full scan and switching mainId dis
     globalThis.requestAnimationFrame = savedGlobals.requestAnimationFrame
     globalThis.cancelAnimationFrame = savedGlobals.cancelAnimationFrame
     globalThis.fetch = savedGlobals.fetch
+  }
+})
+
+test('drawMorphOrb never outputs NaN or black-dot fallback colors across all modes', async () => {
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+  }
+  try {
+    let loaded = null
+    globalThis.window = {
+      __ModuleLoader__: { load(entry) { loaded = entry } },
+      localStorage: { getItem: () => null, setItem() {} },
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    globalThis.document = {
+      documentElement: { lang: 'zh', style: {} },
+      body: { hasAttribute: () => true },
+      head: { appendChild() {} },
+      createElement: () => ({ style: {}, setAttribute() {}, remove() {}, appendChild() {}, getContext: () => null }),
+    }
+    new Function(clientSource)()
+    const mod = loaded.factory(() => ({ createElement: () => null }))
+    const { orbParticleTarget, drawMorphOrb, ORB_SEEDS } = mod._internals
+
+    const modes = ['solving', 'searching', 'working', 'composing', 'connecting', 'breathing', 'complete', 'error']
+    const rgbaRe = /^rgba\(\d+,\d+,\d+,(?:0|1|0?\.\d+)\)$/
+    const mockCtx2d = {
+      fillStyle: '#000000',
+      strokeStyle: '#000000',
+      lineWidth: 1,
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      save() {},
+      restore() {},
+      clearRect() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      stroke() {
+        assert.match(String(this.strokeStyle), rgbaRe, `invalid strokeStyle: ${this.strokeStyle}`)
+      },
+      fill() {
+        assert.match(String(this.fillStyle), rgbaRe, `invalid fillStyle: ${this.fillStyle}`)
+      },
+    }
+
+    for (const mode of modes) {
+      const channels = {
+        edge: mode === 'connecting' ? 1 : 0,
+        check: mode === 'complete' ? 1 : 0,
+        err: mode === 'error' ? 1 : 0,
+      }
+      for (const isDark of [true, false]) {
+        for (let t = 0; t <= 10; t += 0.25) {
+          const particles = Array.from({ length: ORB_SEEDS.length }, (_, i) => orbParticleTarget(mode, i, t))
+          mockCtx2d.fillStyle = '#000000'
+          mockCtx2d.strokeStyle = '#000000'
+          drawMorphOrb(mockCtx2d, 78, particles, channels, t, isDark, 1, mode)
+        }
+      }
+    }
+  } finally {
+    globalThis.window = savedGlobals.window
+    globalThis.document = savedGlobals.document
+  }
+})
+
+test('attachStatusOrb commits each morph to completion before transitioning and converges quickly', () => {
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+    cancelAnimationFrame: globalThis.cancelAnimationFrame,
+  }
+  try {
+    let loaded = null
+    let nextRafId = 1
+    let rafQueue = new Map()
+    let clockMs = 1000
+    const mockCtx2d = {
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      lineCap: 'butt',
+      lineJoin: 'miter',
+      save() {},
+      restore() {},
+      setTransform() {},
+      clearRect() {},
+      beginPath() {},
+      moveTo() {},
+      lineTo() {},
+      arc() {},
+      stroke() {},
+      fill() {},
+    }
+    const makeEl = (tag) => {
+      const children = []
+      const el = {
+        tagName: tag.toUpperCase(),
+        isConnected: true,
+        parentElement: null,
+        width: 0,
+        height: 0,
+        className: '',
+        style: { width: '', height: '' },
+        children,
+        setAttribute() {},
+        removeAttribute() {},
+        appendChild(child) {
+          child.parentElement = el
+          children.push(child)
+          return child
+        },
+        remove() {
+          el.isConnected = false
+          if (el.parentElement) {
+            const idx = el.parentElement.children.indexOf(el)
+            if (idx >= 0) el.parentElement.children.splice(idx, 1)
+            el.parentElement = null
+          }
+        },
+        getBoundingClientRect: () => ({ width: 48, height: 48, top: 0, left: 0, bottom: 48, right: 48 }),
+        getContext: (kind) => (kind === '2d' ? mockCtx2d : null),
+      }
+      return el
+    }
+
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = nextRafId++
+      rafQueue.set(id, cb)
+      return id
+    }
+    globalThis.cancelAnimationFrame = (id) => {
+      rafQueue.delete(id)
+    }
+    globalThis.window = {
+      __ModuleLoader__: { load(entry) { loaded = entry } },
+      localStorage: { getItem: () => null, setItem() {} },
+      devicePixelRatio: 1,
+      innerWidth: 1280,
+      innerHeight: 800,
+      addEventListener() {},
+      removeEventListener() {},
+      matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    }
+    globalThis.document = {
+      documentElement: { lang: 'zh', style: {}, clientWidth: 1280, clientHeight: 800 },
+      body: { hasAttribute: () => true },
+      head: { appendChild() {} },
+      hidden: false,
+      hasFocus: () => true,
+      createElement: makeEl,
+      addEventListener() {},
+      removeEventListener() {},
+    }
+
+    const stepFrames = (count, dtMs = 16) => {
+      for (let i = 0; i < count; i++) {
+        clockMs += dtMs
+        const batch = [...rafQueue.values()]
+        rafQueue.clear()
+        for (const cb of batch) cb(clockMs)
+      }
+    }
+
+    new Function(clientSource)()
+    const mod = loaded.factory(() => ({ createElement: () => null }))
+    const mountEl = makeEl('div')
+    const orb = mod._internals.attachStatusOrb(mountEl)
+
+    // Start active in solving and advance 1 frame
+    orb.update({ active: true, mode: 'solving', size: 48 })
+    stepFrames(1)
+    assert.equal(orb.getState().mode, 'solving')
+
+    // Transition to searching -> enters morph lock immediately
+    orb.update({ active: true, mode: 'searching', size: 48 })
+    assert.equal(orb.getState().mode, 'searching')
+    assert.equal(orb.getState().morphing, true)
+
+    // Mid-morph (~96ms): rapid changes must queue & coalesce to latest without interrupting searching
+    stepFrames(6, 16)
+    orb.update({ active: true, mode: 'working', size: 48 })
+    orb.update({ active: true, mode: 'composing', size: 48 })
+    assert.equal(orb.getState().mode, 'searching')
+    assert.equal(orb.getState().queuedMode, 'composing')
+
+    // Finish remaining 0.42s morph + 0.14s hold -> commits to composing
+    stepFrames(34, 16)
+    assert.equal(orb.getState().mode, 'composing')
+    assert.equal(orb.getState().morphing, true)
+    assert.equal(orb.getState().queuedMode, null)
+
+    // Complete composing morph
+    stepFrames(30, 16)
+    assert.equal(orb.getState().mode, 'composing')
+    assert.equal(orb.getState().morphing, false)
+
+    // Trigger complete -> converges & snaps cleanly quickly (~0.6s-1.2s)
+    orb.update({ active: true, mode: 'complete', size: 48 })
+    assert.equal(orb.getState().mode, 'complete')
+    assert.equal(orb.getState().morphing, true)
+    stepFrames(75, 16)
+    assert.equal(orb.getState().mode, 'complete')
+    assert.equal(orb.getState().morphing, false)
+
+    orb.dispose()
+  } finally {
+    globalThis.window = savedGlobals.window
+    globalThis.document = savedGlobals.document
+    globalThis.requestAnimationFrame = savedGlobals.requestAnimationFrame
+    globalThis.cancelAnimationFrame = savedGlobals.cancelAnimationFrame
   }
 })

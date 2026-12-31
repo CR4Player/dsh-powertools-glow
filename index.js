@@ -81,11 +81,6 @@ function safeGet(ctx, service) {
   }
 }
 
-/**
- * Resolve the DSH home directory. DSH 0.3.0 exposes `dshHomePath` as a function
- * (`dshHomePath(...segments)`), while older builds and hand-built contexts may
- * inject a plain string, so both shapes are accepted.
- */
 function resolveDshHome(ctx) {
   const provided = safeGet(ctx, 'dshHomePath')
   if (typeof provided === 'function') {
@@ -93,10 +88,9 @@ function resolveDshHome(ctx) {
       const value = provided()
       if (typeof value === 'string' && value !== '') return value
     } catch {
-      // Fall through to string/homedir fallbacks.
+      // Fall through to default home directory.
     }
   }
-  if (typeof provided === 'string' && provided !== '') return provided
   return join(homedir(), '.dsh')
 }
 

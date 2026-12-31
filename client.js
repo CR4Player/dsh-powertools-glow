@@ -2246,7 +2246,12 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         : mode === 'error'
           ? (isDark ? [248, 113, 113] : [220, 38, 38])
           : (isDark ? [244, 244, 246] : [24, 24, 27])
-      const rgba = (a) => `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${Math.max(0, Math.min(1, a * fadeAlpha)).toFixed(3)})`
+      const rgba = (a) => {
+        const alpha = Number.isFinite(a) && Number.isFinite(fadeAlpha)
+          ? Math.max(0, Math.min(1, a * fadeAlpha))
+          : 0
+        return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${alpha.toFixed(3)})`
+      }
 
       ctx2d.clearRect(0, 0, size, size)
       if (fadeAlpha <= 0.005) return
@@ -2262,7 +2267,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         slot.sy = cy + p.y * R * s
         slot.z = p.z
         slot.s = s
-        slot.d = (p.z + 1) * 0.5
+        slot.d = Math.max(0, Math.min(1, (p.z + 1) * 0.5))
         slot.a = p.a
         slot.r = p.r
       }
@@ -2305,7 +2310,9 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
       projected.sort((a, b) => a.z - b.z)
       for (const p of projected) {
         if (p.a < 0.015) continue
-        const depthAlpha = p.a * (0.16 + 0.84 * Math.pow(p.d, 1.15))
+        const d = Math.max(0, Math.min(1, p.d))
+        const depthAlpha = p.a * (0.16 + 0.84 * Math.pow(d, 1.15))
+        if (!Number.isFinite(depthAlpha) || depthAlpha * fadeAlpha <= 0.002) continue
         ctx2d.fillStyle = rgba(depthAlpha * (isDark ? 0.96 : 0.88))
         ctx2d.beginPath()
         ctx2d.arc(p.sx, p.sy, Math.max(minRadius, p.r * unit * p.s), 0, Math.PI * 2)
@@ -2342,6 +2349,9 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
       }
     }
 
+    const ORB_MORPH_DURATION = 0.42
+    const ORB_MORPH_HOLD = 0.14
+
     function attachStatusOrb(mountEl) {
       const wrap = document.createElement('span')
       wrap.className = 'dpg-orb-wrap'
@@ -2359,6 +2369,9 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         t: 1.2,
         fade: 0,
         morphElapsed: 1,
+        morphing: false,
+        settleElapsed: 0,
+        queuedMode: null,
         channels: { edge: 0, check: 0, err: 0 },
         particles: Array.from({ length: ORB_N }, (_, i) => orbParticleTarget('solving', i, 1.2)),
         projected: Array.from({ length: ORB_N }, () => ({ sx: 0, sy: 0, z: 0, s: 1, d: 0.5, a: 0, r: 0.5 })),
@@ -2372,27 +2385,6 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
       const reducedMql = typeof window.matchMedia === 'function'
         ? window.matchMedia('(prefers-reduced-motion: reduce)')
         : null
-
-      const clearIdleRelease = () => {
-        if (st.idleReleaseTimer) {
-          clearTimeout(st.idleReleaseTimer)
-          st.idleReleaseTimer = 0
-        }
-      }
-
-      const scheduleIdleRelease = () => {
-        if (st.idleReleaseTimer || st.disposed || !st.glState) return
-        st.idleReleaseTimer = setTimeout(() => {
-          st.idleReleaseTimer = 0
-          if (st.disposed || st.active || st.fade > 0.001) return
-          releaseGl()
-          if (canvas) {
-            canvas.removeEventListener('webglcontextlost', onContextLost, false)
-            if (canvas.isConnected) canvas.remove()
-            canvas = null
-          }
-        }, 10000)
-      }
 
       const clearScheduled = () => {
         if (st.raf) { cancelAnimationFrame(st.raf); st.raf = 0 }
@@ -2415,11 +2407,20 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         ctx2d.restore()
       }
 
+      const snapStateToMode = (targetMode) => {
+        st.mode = targetMode
+        st.morphing = false
+        st.morphElapsed = 1
+        st.settleElapsed = 0
+        st.queuedMode = null
+        for (let i = 0; i < ORB_N; i++) st.particles[i] = orbParticleTarget(targetMode, i, st.t)
+        st.channels.edge = targetMode === 'connecting' ? 1 : 0
+        st.channels.check = targetMode === 'complete' ? 1 : 0
+        st.channels.err = targetMode === 'error' ? 1 : 0
+      }
+
       const snapToTarget = () => {
-        for (let i = 0; i < ORB_N; i++) st.particles[i] = orbParticleTarget(st.mode, i, st.t)
-        st.channels.edge = st.mode === 'connecting' ? 1 : 0
-        st.channels.check = st.mode === 'complete' ? 1 : 0
-        st.channels.err = st.mode === 'error' ? 1 : 0
+        snapStateToMode(st.mode)
         st.fade = st.active ? 1 : 0
         drawNow()
       }
@@ -2437,6 +2438,10 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         st.lastTs = now
 
         if (reduced) {
+          if (st.queuedMode !== null) {
+            st.mode = st.queuedMode
+            st.queuedMode = null
+          }
           snapToTarget()
           st.lastTs = 0
           return
@@ -2453,10 +2458,14 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         }
 
         if (isAnimated) st.t += dt
-        st.morphElapsed = Math.min(1, st.morphElapsed + dt / 1.2)
+        if (st.morphing) {
+          st.morphElapsed = Math.min(1, st.morphElapsed + dt / ORB_MORPH_DURATION)
+        } else {
+          st.morphElapsed = 1
+        }
         const morphEase = st.morphElapsed * st.morphElapsed * (3 - 2 * st.morphElapsed)
-        const k = 1 - Math.exp(-dt * (2.0 + 3.2 * morphEase))
-        const chK = 1 - Math.exp(-dt * (1.8 + 2.6 * morphEase))
+        const k = 1 - Math.exp(-dt * (5.5 + 7.5 * morphEase))
+        const chK = 1 - Math.exp(-dt * (5.0 + 7.0 * morphEase))
         let maxDelta = Math.abs(fadeTarget - st.fade)
         for (let i = 0; i < ORB_N; i++) {
           const p = st.particles[i]
@@ -2485,7 +2494,36 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
         }
         drawNow()
 
-        if (!isAnimated && st.morphElapsed >= 1 && maxDelta < 0.004) {
+        const isTerminal = !isAnimated
+        const morphFinished = st.morphElapsed >= 1 && (!isTerminal || maxDelta < 0.008)
+
+        if (st.morphing && morphFinished) {
+          if (st.queuedMode !== null && st.queuedMode !== st.mode) {
+            st.settleElapsed += dt
+            if (st.settleElapsed >= ORB_MORPH_HOLD) {
+              st.mode = st.queuedMode
+              st.queuedMode = null
+              st.morphing = true
+              st.morphElapsed = 0
+              st.settleElapsed = 0
+            }
+          } else {
+            st.morphing = false
+            st.settleElapsed = 0
+            st.queuedMode = null
+          }
+        } else if (!st.morphing && st.queuedMode !== null && st.queuedMode !== st.mode) {
+          st.mode = st.queuedMode
+          st.queuedMode = null
+          st.morphing = true
+          st.morphElapsed = 0
+          st.settleElapsed = 0
+        }
+
+        const settledTerminal = (
+          st.mode === 'complete' || st.mode === 'error'
+        ) && !st.morphing && st.queuedMode === null && maxDelta < 0.006 && Math.abs(fadeTarget - st.fade) < 0.004
+        if (settledTerminal) {
           snapToTarget()
           st.lastTs = 0
           return
@@ -2549,6 +2587,12 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
 
       return {
         el: wrap,
+        getState: () => ({
+          mode: st.mode,
+          morphing: st.morphing,
+          morphElapsed: st.morphElapsed,
+          queuedMode: st.queuedMode,
+        }),
         update({ active, mode, size }) {
           if (st.disposed) return
           const nextSize = Math.max(16, Math.round(Number(size) || 40))
@@ -2559,13 +2603,37 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
             wrap.style.width = `${nextSize}px`
             wrap.style.height = `${nextSize}px`
           }
-          const modeChanged = st.mode !== nextMode
-          const changed = st.active !== nextActive || modeChanged || st.size !== nextSize
-          if (modeChanged) st.morphElapsed = 0
+
+          const wasHidden = !st.active && st.fade <= 0.005
+          let stateChanged = st.active !== nextActive || st.size !== nextSize
           st.active = nextActive
-          st.mode = nextMode
           st.size = nextSize
-          if (!changed && (st.raf || st.timer)) return
+
+          if (wasHidden && nextActive) {
+            if (st.mode !== nextMode || st.morphing || st.queuedMode !== null) {
+              snapStateToMode(nextMode)
+              stateChanged = true
+            }
+          } else if (nextMode === st.mode) {
+            if (st.queuedMode !== null) {
+              st.queuedMode = null
+              stateChanged = true
+            }
+          } else if (st.morphing) {
+            if (st.queuedMode !== nextMode) {
+              st.queuedMode = nextMode
+              stateChanged = true
+            }
+          } else {
+            st.mode = nextMode
+            st.morphing = true
+            st.morphElapsed = 0
+            st.settleElapsed = 0
+            st.queuedMode = null
+            stateChanged = true
+          }
+
+          if (!stateChanged && (st.raf || st.timer)) return
           if (st.active || st.fade > 0.005) wake()
         },
         dispose() {
@@ -3015,7 +3083,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
     }
 
     function createOrbModeSmoother({
-      minDwellMs = 900,
+      minDwellMs = 650,
       returnToSolvingDelayMs = 180,
       now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()),
     } = {}) {
@@ -3913,7 +3981,7 @@ html[data-dpg-sb-style="pulse-outside"] [${SB_RUNNING_ATTR}="true"] .dpg-sb-plum
 
     return {
       inject: ['slots'],
-      _internals: { extractEventSignals, createEventSignalState, applyEventEntries, finalizeEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget, ORB_SEEDS, ORB_CONN_EDGES, ORB_CONN_PULSE_EDGES },
+      _internals: { extractEventSignals, createEventSignalState, applyEventEntries, finalizeEventSignals, resolveDshOrbMode, createOrbModeSmoother, orbParticleTarget, drawMorphOrb, attachStatusOrb, ORB_SEEDS, ORB_CONN_EDGES, ORB_CONN_PULSE_EDGES },
       apply(ctx) {
         const store = createStore(ctx)
         const disposeStyle = mountStyle(STYLE_ID, buildStylesheet())
